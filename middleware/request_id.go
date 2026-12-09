@@ -25,6 +25,9 @@ package middleware
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"net/http"
+	"net/textproto"
+	"sync"
 
 	"github.com/vicanso/elton/v2"
 )
@@ -53,6 +56,32 @@ type RequestIDConfig struct {
 	DisableResponseHeader bool
 }
 
+type randChunk struct {
+	buf [4096]byte
+	off int
+}
+
+var requestIDRandPool = sync.Pool{
+	New: func() any {
+		return &randChunk{off: 4096}
+	},
+}
+
+func readPooledRand(dst *[16]byte) bool {
+	c := requestIDRandPool.Get().(*randChunk)
+	if c.off+16 > len(c.buf) {
+		if _, err := rand.Read(c.buf[:]); err != nil {
+			requestIDRandPool.Put(c)
+			return false
+		}
+		c.off = 0
+	}
+	copy(dst[:], c.buf[c.off:c.off+16])
+	c.off += 16
+	requestIDRandPool.Put(c)
+	return true
+}
+
 // NewDefaultRequestID returns request-id middleware with defaults.
 func NewDefaultRequestID() elton.Handler {
 	return NewRequestID(RequestIDConfig{})
@@ -67,6 +96,7 @@ func NewRequestID(config RequestIDConfig) elton.Handler {
 	if header == "" {
 		header = HeaderXRequestID
 	}
+	canonHeader := textproto.CanonicalMIMEHeaderKey(header)
 	ctxKey := config.ContextKey
 	if ctxKey == "" {
 		ctxKey = ContextKeyRequestID
@@ -75,23 +105,32 @@ func NewRequestID(config RequestIDConfig) elton.Handler {
 	if gen == nil {
 		gen = defaultRequestID
 	}
+	disableResp := config.DisableResponseHeader
 	return func(c *elton.Context) error {
 		if skipper(c) {
 			return c.Next()
 		}
-		id := c.GetRequestHeader(header)
+		var id string
+		if c.Request.Header != nil {
+			if vals := c.Request.Header[canonHeader]; len(vals) > 0 {
+				id = vals[0]
+			}
+		}
 		if id == "" {
 			id = gen()
 			// 便于下游 logger {>X-Request-Id} 读到
-			c.SetRequestHeader(header, id)
+			if c.Request.Header == nil {
+				c.Request.Header = make(http.Header)
+			}
+			c.Request.Header[canonHeader] = []string{id}
 		}
 		c.Set(ctxKey, id)
 		// 与 elton.GenerateID 对齐时可选：不覆盖已有 ID
 		if c.ID == "" {
 			c.ID = id
 		}
-		if !config.DisableResponseHeader {
-			c.SetHeader(header, id)
+		if !disableResp {
+			c.Header()[canonHeader] = []string{id}
 		}
 		return c.Next()
 	}
@@ -104,9 +143,11 @@ func GetRequestID(c *elton.Context) string {
 
 func defaultRequestID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if !readPooledRand(&b) {
 		// 极低概率：退化为固定长度零串仍可区分为空
 		return "00000000000000000000000000000000"
 	}
-	return hex.EncodeToString(b[:])
+	var dst [32]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
 }

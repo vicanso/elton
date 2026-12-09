@@ -25,6 +25,8 @@ package elton
 import (
 	"context"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -77,4 +79,70 @@ func TestTemplates(t *testing.T) {
 
 	assert.NotNil(DefaultTemplateParsers.Get("html"))
 	assert.NotNil(DefaultTemplateParsers.Get("tmpl"))
+	assert.Nil(TemplateParsers(nil).Get("html"))
+	assert.Nil(DefaultTemplateParsers.Get(""))
+	assert.Panics(func() {
+		DefaultTemplateParsers.Add("", NewHTMLTemplate(nil))
+	})
+
+	ht := NewHTMLTemplate(nil)
+	_, err := ht.Render(context.Background(), "{{", nil)
+	assert.NotNil(err)
+	_, err = ht.RenderFile(context.Background(), "/no/such/file.html", nil)
+	assert.NotNil(err)
+}
+
+func TestHTMLTemplateCache(t *testing.T) {
+	assert := assert.New(t)
+	var reads atomic.Int32
+	ht := &HTMLTemplate{
+		EnableCache: true,
+		readFile: func(filename string) ([]byte, error) {
+			reads.Add(1)
+			return []byte("<p>{{.Name}}</p>"), nil
+		},
+	}
+
+	// RenderFile caches parsed template and skips disk read on hit
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := ht.RenderFile(context.Background(), "page.html", struct{ Name string }{Name: "v2"})
+			assert.Nil(err)
+			assert.Equal("<p>v2</p>", out)
+
+			tOut, err := ht.Render(context.Background(), "<span>{{.Name}}</span>", struct{ Name string }{Name: "hi"})
+			assert.Nil(err)
+			assert.Equal("<span>hi</span>", tOut)
+		}()
+	}
+	wg.Wait()
+	readsBeforeClear := reads.Load()
+	assert.GreaterOrEqual(readsBeforeClear, int32(1))
+
+	// Subsequent single call must NOT call readFile again
+	out, err := ht.RenderFile(context.Background(), "page.html", struct{ Name string }{Name: "again"})
+	assert.Nil(err)
+	assert.Equal("<p>again</p>", out)
+	assert.Equal(readsBeforeClear, reads.Load())
+
+	// ClearCache invalidates cached files & texts
+	ht.ClearCache()
+	_, err = ht.RenderFile(context.Background(), "page.html", struct{ Name string }{Name: "refreshed"})
+	assert.Nil(err)
+	assert.Equal(readsBeforeClear+1, reads.Load())
+
+	// Parse error in cached mode returns error and is not cached
+	_, err = ht.Render(context.Background(), "{{", nil)
+	assert.NotNil(err)
+	htParseErr := &HTMLTemplate{
+		EnableCache: true,
+		readFile: func(_ string) ([]byte, error) {
+			return []byte("{{"), nil
+		},
+	}
+	_, err = htParseErr.RenderFile(context.Background(), "bad.html", nil)
+	assert.NotNil(err)
 }

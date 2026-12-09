@@ -79,7 +79,7 @@ func NewTimeout(config TimeoutConfig) elton.Handler {
 		c.WithContext(ctx)
 
 		err := c.Next()
-		if ctx.Err() == context.DeadlineExceeded {
+		if !c.Committed && ctx.Err() == context.DeadlineExceeded {
 			if err == nil ||
 				errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(err, context.Canceled) {

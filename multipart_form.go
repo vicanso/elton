@@ -36,6 +36,7 @@ import (
 
 type MultipartForm struct {
 	w           *multipart.Writer
+	file        *os.File
 	tmpfile     string
 	contentType string
 }
@@ -54,6 +55,7 @@ func (f *MultipartForm) newFileBuffer() error {
 	if err != nil {
 		return err
 	}
+	f.file = file
 	f.tmpfile = file.Name()
 	f.w = multipart.NewWriter(file)
 	f.contentType = f.w.FormDataContentType()
@@ -117,31 +119,49 @@ func (f *MultipartForm) AddFile(name, filename string, reader ...io.Reader) erro
 	return nil
 }
 
-// Reader returns a render of form
-func (f *MultipartForm) Reader() (io.Reader, error) {
+// Reader closes the multipart write buffer and opens the backing temp file for reading.
+func (f *MultipartForm) Reader() (io.ReadCloser, error) {
 	if f.w == nil {
 		return nil, errors.New("multi part is nil")
 	}
 	err := f.w.Close()
+	f.w = nil
+	var closeErr error
+	if f.file != nil {
+		closeErr = f.file.Close()
+		f.file = nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	f.w = nil
+	if closeErr != nil {
+		return nil, closeErr
+	}
 	return os.Open(f.tmpfile)
 }
 
-// Close closes the writer and removes the tmpfile
+// Close closes the writer, backing file, and removes the tmpfile
 func (f *MultipartForm) Close() error {
+	var errs []error
 	if f.w != nil {
-		err := f.w.Close()
-		if err != nil {
-			return err
+		if err := f.w.Close(); err != nil {
+			errs = append(errs, err)
 		}
+		f.w = nil
+	}
+	if f.file != nil {
+		if err := f.file.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		f.file = nil
 	}
 	if f.tmpfile != "" {
-		return os.Remove(f.tmpfile)
+		if err := os.Remove(f.tmpfile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+		f.tmpfile = ""
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // ContentType returns the content type of form

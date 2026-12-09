@@ -24,6 +24,7 @@ package middleware
 
 import (
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -121,4 +122,22 @@ func TestTracker(t *testing.T) {
 		info.Latency = 0
 		assert.Equal(tt.info, info)
 	}
+
+	// Multi-byte UTF-8 truncation preserves valid UTF-8 rune boundaries
+	s := "你好世界hello"
+	assert.Equal("你好", truncateString(s, 7))
+	assert.Equal("你好世界", truncateString("你好世界", 12))
+	// Skipper & panic on nil OnTrack
+	assert.Panics(func() {
+		NewTracker(TrackerConfig{})
+	})
+	skipperFn := NewTracker(TrackerConfig{
+		OnTrack: func(_ *TrackerInfo, _ *elton.Context) {
+			t.Fatal("should be skipped")
+		},
+		Skipper: func(_ *elton.Context) bool { return true },
+	})
+	c := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	c.Next = func() error { return nil }
+	assert.Nil(skipperFn(c))
 }

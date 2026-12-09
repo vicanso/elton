@@ -26,9 +26,72 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"sync"
 
 	"github.com/vicanso/elton/v2"
 )
+
+const gzipWriterPoolCount = gzip.BestCompression - gzip.HuffmanOnly + 1
+
+var gzipWriterPools [gzipWriterPoolCount]sync.Pool
+
+type pooledGzipReader struct {
+	br bytes.Reader
+	gr *gzip.Reader
+}
+
+var gzipReaderPool sync.Pool
+
+func acquireGzipWriter(dst io.Writer, level int) (*gzip.Writer, error) {
+	if level < gzip.HuffmanOnly || level > gzip.BestCompression {
+		return gzip.NewWriterLevel(dst, level)
+	}
+	pool := &gzipWriterPools[level-gzip.HuffmanOnly]
+	if v := pool.Get(); v != nil {
+		w := v.(*gzip.Writer)
+		w.Reset(dst)
+		return w, nil
+	}
+	return gzip.NewWriterLevel(dst, level)
+}
+
+func releaseGzipWriter(w *gzip.Writer, level int) {
+	if w == nil || level < gzip.HuffmanOnly || level > gzip.BestCompression {
+		return
+	}
+	w.Reset(io.Discard)
+	gzipWriterPools[level-gzip.HuffmanOnly].Put(w)
+}
+
+func acquireGzipReader(buf []byte) (*pooledGzipReader, error) {
+	if v := gzipReaderPool.Get(); v != nil {
+		p := v.(*pooledGzipReader)
+		p.br.Reset(buf)
+		if err := p.gr.Reset(&p.br); err != nil {
+			p.br.Reset(nil)
+			gzipReaderPool.Put(p)
+			return nil, err
+		}
+		return p, nil
+	}
+	p := &pooledGzipReader{}
+	p.br.Reset(buf)
+	gr, err := gzip.NewReader(&p.br)
+	if err != nil {
+		return nil, err
+	}
+	p.gr = gr
+	return p, nil
+}
+
+func releaseGzipReader(p *pooledGzipReader) {
+	if p == nil {
+		return
+	}
+	_ = p.gr.Close()
+	p.br.Reset(nil)
+	gzipReaderPool.Put(p)
+}
 
 type (
 	// GzipCompressor gzip compress
@@ -54,17 +117,20 @@ func (g *GzipCompressor) Accept(c *elton.Context, bodySize int) (bool, string) {
 
 // GzipCompress compress data by gzip
 func GzipCompress(buf []byte, level int) (*bytes.Buffer, error) {
-	buffer := new(bytes.Buffer)
+	initCap := max(128, len(buf)/2)
+	buffer := bytes.NewBuffer(make([]byte, 0, initCap))
 
-	w, err := gzip.NewWriterLevel(buffer, level)
+	w, err := acquireGzipWriter(buffer, level)
 	if err != nil {
 		return nil, err
 	}
 	_, err = w.Write(buf)
 	if err != nil {
+		releaseGzipWriter(w, level)
 		return nil, err
 	}
 	err = w.Close()
+	releaseGzipWriter(w, level)
 	if err != nil {
 		return nil, err
 	}
@@ -73,18 +139,17 @@ func GzipCompress(buf []byte, level int) (*bytes.Buffer, error) {
 
 // GzipDecompress decompress data of gzip
 func GzipDecompress(buf []byte) (*bytes.Buffer, error) {
-	r, err := gzip.NewReader(bytes.NewBuffer(buf))
+	p, err := acquireGzipReader(buf)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_ = r.Close()
-	}()
-	data, err := io.ReadAll(r)
+	out := bytes.NewBuffer(make([]byte, 0, max(256, len(buf)*2)))
+	_, err = out.ReadFrom(p.gr)
+	releaseGzipReader(p)
 	if err != nil {
 		return nil, err
 	}
-	return bytes.NewBuffer(data), nil
+	return out, nil
 }
 
 // Compress compress data by gzip
@@ -113,17 +178,11 @@ func (g *GzipCompressor) getMinLength() int {
 
 // Pipe compress by pipe
 func (g *GzipCompressor) Pipe(c *elton.Context) error {
-	r := c.Body.(io.Reader)
-	closer, ok := c.Body.(io.Closer)
-	if ok {
-		defer func() {
-			_ = closer.Close()
-		}()
-	}
-	w, _ := gzip.NewWriterLevel(c.Response, g.getLevel())
+	level := g.getLevel()
+	w, _ := acquireGzipWriter(c.Response, level)
 	defer func() {
 		_ = w.Close()
+		releaseGzipWriter(w, level)
 	}()
-	_, err := io.Copy(w, r)
-	return err
+	return pipeBodyToWriter(c, w)
 }

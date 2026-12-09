@@ -23,7 +23,6 @@
 package middleware
 
 import (
-	"bytes"
 	"strings"
 
 	"github.com/vicanso/elton/v2"
@@ -67,12 +66,12 @@ func NewError(config ErrorConfig) elton.Handler {
 			strings.Contains(c.GetRequestHeader("Accept"), "application/json") {
 			// 序列化失败时降级为 text 输出
 			if buf, e := he.ToJSON(); e == nil {
-				c.BodyBuffer = bytes.NewBuffer(buf)
+				c.AcquireBodyBuffer().Write(buf)
 				c.SetHeader(elton.HeaderContentType, elton.MIMEApplicationJSON)
 				return nil
 			}
 		}
-		c.BodyBuffer = bytes.NewBufferString(he.Error())
+		c.AcquireBodyBuffer().WriteString(he.Error())
 		c.SetHeader(elton.HeaderContentType, elton.MIMETextPlain)
 
 		return nil

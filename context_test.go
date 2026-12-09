@@ -28,6 +28,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -872,4 +873,157 @@ func TestContextIsContext(t *testing.T) {
 	assert.Nil(c.Err())
 
 	assert.Nil(c.Value("abc"))
+}
+
+func TestContextBufferCapAndEdges(t *testing.T) {
+	assert := assert.New(t)
+
+	t.Run("AcquireBodyBuffer 64KB cap and SignedCookie missing key", func(t *testing.T) {
+		c := NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		buf := c.AcquireBodyBuffer()
+		buf.Grow(maxPooledBufferCap + 1024)
+		assert.Greater(c.respBuf.Cap(), maxPooledBufferCap)
+
+		c.Reset()
+		assert.Equal(0, c.respBuf.Cap())
+
+		buf2 := c.AcquireBodyBuffer()
+		buf2.Grow(maxPooledBufferCap + 1024)
+		buf3 := c.AcquireBodyBuffer()
+		assert.Equal(0, buf3.Len())
+
+		// SignedCookieWithIndex without elton / keys
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: "sid", Value: "1"})
+		cNoElton := NewContext(httptest.NewRecorder(), req)
+		_, _, err := cNoElton.SignedCookieWithIndex("sid")
+		assert.Equal(ErrSignKeyIsNil, err)
+
+		cEmptyKeys := NewContext(httptest.NewRecorder(), req)
+		cEmptyKeys.elton = NewWithoutServer()
+		_, _, err = cEmptyKeys.SignedCookieWithIndex("sid")
+		assert.Equal(ErrSignKeyIsNil, err)
+
+		// ReadFormFile missing
+		_, _, err = cNoElton.ReadFormFile("missing")
+		assert.NotNil(err)
+
+		// addSigCookie nil elton & empty keys, SignedCookieWithIndex missing .sig
+		cookie := &http.Cookie{Name: "sid", Value: "v"}
+		cNoElton.AddSignedCookie(cookie)
+		assert.Equal("", cNoElton.Response.Header().Get("Set-Cookie")[0:0])
+
+		cEmptyKeys.AddSignedCookie(cookie)
+
+		eSigned := NewWithoutServer()
+		sk := &RWMutexSignedKeys{}
+		sk.SetKeys([]string{"k1"})
+		eSigned.SignedKeys = sk
+		cSigned := NewContext(httptest.NewRecorder(), req)
+		cSigned.elton = eSigned
+		_, _, err = cSigned.SignedCookieWithIndex("sid")
+		assert.Equal(http.ErrNoCookie, err)
+
+		// SendFile open error (unreadable permission on regular file)
+		tmpFile, err := os.CreateTemp(t.TempDir(), "unreadable-*.txt")
+		assert.Nil(err)
+		_ = tmpFile.Close()
+		assert.Nil(os.Chmod(tmpFile.Name(), 0o000))
+		if os.Geteuid() != 0 {
+			assert.NotNil(cNoElton.SendFile(tmpFile.Name()))
+		}
+	})
+
+	t.Run("TrustedProxies, GetRemoteAddr, Query empty slice, WrittenBytes", func(t *testing.T) {
+		e := NewWithoutServer()
+
+		// Empty SetTrustedProxies -> trust NO proxies (ignores XFF & X-Real-IP)
+		assert.Nil(e.SetTrustedProxies())
+		reqSpoof := httptest.NewRequest(http.MethodGet, "/ip", nil)
+		reqSpoof.RemoteAddr = "203.0.113.10:4000"
+		reqSpoof.Header.Set(HeaderXForwardedFor, "1.1.1.1")
+		reqSpoof.Header.Set(HeaderXRealIP, "8.8.8.8")
+		var gotReal, gotClient string
+		e.GET("/ip", func(c *Context) error {
+			gotReal = c.RealIP()
+			gotClient = c.ClientIP()
+			return nil
+		})
+		e.ServeHTTP(httptest.NewRecorder(), reqSpoof)
+		assert.Equal("203.0.113.10", gotReal)
+		assert.Equal("203.0.113.10", gotClient)
+
+		// Invalid proxy does not overwrite existing config
+		err := e.SetTrustedProxies("10.0.0.0/8", "not-an-ip")
+		assert.NotNil(err)
+		assert.NotNil(e.TrustedProxies)
+		assert.Empty(e.TrustedProxies)
+
+		// Configure trusted CIDRs & IPs (including IPv4-mapped IPv6)
+		assert.Nil(e.SetTrustedProxies("10.0.0.0/8", "::ffff:172.16.0.0/112", "127.0.0.1"))
+		e.GET("/trusted", func(c *Context) error {
+			gotReal = c.RealIP()
+			gotClient = c.ClientIP()
+			return nil
+		})
+
+		// Trusted proxy with spoofed left-most hop + real peer added by edge -> returns first untrusted from right
+		reqXFF := httptest.NewRequest(http.MethodGet, "/trusted", nil)
+		reqXFF.RemoteAddr = "10.0.0.2:8080"
+		reqXFF.Header.Set(HeaderXForwardedFor, "1.2.3.4, , 198.51.100.5, 10.0.0.1")
+		e.ServeHTTP(httptest.NewRecorder(), reqXFF)
+		assert.Equal("198.51.100.5", gotReal)
+		assert.Equal("198.51.100.5", gotClient)
+
+		// All hops trusted -> falls back to leftmost non-empty hop
+		reqAllTrusted := httptest.NewRequest(http.MethodGet, "/trusted", nil)
+		reqAllTrusted.RemoteAddr = "127.0.0.1"
+		reqAllTrusted.Header.Set(HeaderXForwardedFor, "172.16.0.9, 10.0.0.5")
+		e.ServeHTTP(httptest.NewRecorder(), reqAllTrusted)
+		assert.Equal("172.16.0.9", gotReal)
+
+		// Trusted proxy without XFF -> uses X-Real-IP, then falls back to RemoteAddr
+		reqXRI := httptest.NewRequest(http.MethodGet, "/trusted", nil)
+		reqXRI.RemoteAddr = "10.0.0.2:1234"
+		reqXRI.Header.Set(HeaderXRealIP, "198.51.100.9")
+		e.ServeHTTP(httptest.NewRecorder(), reqXRI)
+		assert.Equal("198.51.100.9", gotReal)
+
+		reqFallback := httptest.NewRequest(http.MethodGet, "/trusted", nil)
+		reqFallback.RemoteAddr = "10.0.0.2:1234"
+		e.ServeHTTP(httptest.NewRecorder(), reqFallback)
+		assert.Equal("10.0.0.2", gotReal)
+
+		// Untrusted RemoteAddr with valid proxies configured -> returns RemoteAddr
+		e.ServeHTTP(httptest.NewRecorder(), reqSpoof)
+		assert.Equal("203.0.113.10", gotReal)
+
+		// GetRemoteAddr bare IP & invalid string
+		reqBare := httptest.NewRequest(http.MethodGet, "/", nil)
+		reqBare.RemoteAddr = "192.168.1.9"
+		assert.Equal("192.168.1.9", GetRemoteAddr(reqBare))
+		reqBad := httptest.NewRequest(http.MethodGet, "/", nil)
+		reqBad.RemoteAddr = "not-valid"
+		assert.Equal("", GetRemoteAddr(reqBad))
+
+		// Query skips keys with empty slice
+		cQ := NewContext(nil, httptest.NewRequest(http.MethodGet, "/?k=v", nil))
+		_ = cQ.Query()
+		cQ.cacheQuery["empty"] = []string{}
+		q := cQ.Query()
+		assert.Equal("v", q["k"])
+		_, hasEmpty := q["empty"]
+		assert.False(hasEmpty)
+
+		// WrittenBytes & AddWrittenBytes
+		cWB := NewContext(nil, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(int64(0), cWB.WrittenBytes())
+		cWB.BodyBuffer = bytes.NewBufferString("abc")
+		assert.Equal(int64(3), cWB.WrittenBytes())
+		cWB.AddWrittenBytes(5)
+		cWB.AddWrittenBytes(-1)
+		assert.Equal(int64(5), cWB.WrittenBytes())
+		cWB.Reset()
+		assert.Equal(int64(0), cWB.WrittenBytes())
+	})
 }

@@ -24,7 +24,9 @@ package middleware
 
 import (
 	"bytes"
+	"net/http"
 	"path/filepath"
+	"strings"
 
 	"github.com/vicanso/elton/v2"
 	"github.com/vicanso/hes"
@@ -38,9 +40,10 @@ type RenderData struct {
 }
 
 type RendererConfig struct {
-	Skipper  elton.Skipper
-	ViewPath string
-	Parsers  elton.TemplateParsers
+	Skipper     elton.Skipper
+	ViewPath    string
+	Parsers     elton.TemplateParsers
+	EnableCache bool
 }
 
 func (data *RenderData) getTemplateType() string {
@@ -74,6 +77,12 @@ var (
 		Message:    "file and text can not be nil",
 		Category:   ErrRendererCategory,
 	}
+	// ErrRendererOutOfPath template file path escapes configured ViewPath
+	ErrRendererOutOfPath = &hes.Error{
+		StatusCode: http.StatusBadRequest,
+		Message:    "template file out of view path",
+		Category:   ErrRendererCategory,
+	}
 )
 
 // NewRenderer returns a new renderer middleware.
@@ -83,7 +92,18 @@ func NewRenderer(config RendererConfig) elton.Handler {
 	skipper := getSkipper(config.Skipper)
 	parsers := config.Parsers
 	if parsers == nil {
-		parsers = elton.DefaultTemplateParsers
+		if config.EnableCache {
+			parsers = elton.NewTemplateParsers()
+			cachedHTML := &elton.HTMLTemplate{EnableCache: true}
+			parsers.Add("tmpl", cachedHTML)
+			parsers.Add("html", cachedHTML)
+		} else {
+			parsers = elton.DefaultTemplateParsers
+		}
+	}
+	var basePath string
+	if config.ViewPath != "" {
+		basePath = filepath.Clean(config.ViewPath)
 	}
 	return func(c *elton.Context) error {
 		err := c.Next()
@@ -123,7 +143,16 @@ func NewRenderer(config RendererConfig) elton.Handler {
 		}
 		var html string
 		if data.File != "" {
-			file := filepath.Join(config.ViewPath, data.File)
+			var file string
+			if basePath != "" {
+				file = filepath.Join(basePath, data.File)
+				if file != basePath &&
+					!strings.HasPrefix(file, basePath+string(filepath.Separator)) {
+					return ErrRendererOutOfPath
+				}
+			} else {
+				file = filepath.Clean(data.File)
+			}
 			html, err = parser.RenderFile(c.Context(), file, data.Data)
 		} else {
 			html, err = parser.Render(c.Context(), data.Text, data.Data)

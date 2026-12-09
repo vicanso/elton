@@ -2,7 +2,7 @@
 description: 路由参数
 ---
 
-Elton 路由基于 Go 1.22+ 标准库 `net/http.ServeMux` 的 pattern 语法。命名参数用 `{name}`，剩余路径用 `{name...}`。取参使用 `c.Param(name)`（或 `c.Request.PathValue(name)` / `c.Params.ToMap()`）。
+Elton 路由使用内置零分配 Radix 路由器，兼容 Go 1.22+ pattern 语法。命名参数用 `{name}`，剩余路径用 `{name...}`。取参使用 `c.Param(name)` 或 `c.Params.ToMap()`。
 
 ```go
 package main

@@ -43,6 +43,18 @@ func TestBufferPool(t *testing.T) {
 
 	buf = bp.Get()
 	assert.NotNil(buf)
+
+	// >64KB buffer must not be returned to pool, nil Put is safe
+	bp.Put(nil)
+	big := bytes.NewBuffer(make([]byte, 0, maxPooledBufferCap+1))
+	bp.Put(big)
+
+	// NewBufferPool(0) uses zero-cap bytes.Buffer
+	defaultPool := NewBufferPool(0)
+	b0 := defaultPool.Get()
+	assert.Equal(0, b0.Len())
+	assert.Equal(0, b0.Cap())
+	defaultPool.Put(b0)
 }
 
 func TestReadAllInitCap(t *testing.T) {
@@ -61,6 +73,11 @@ func TestReadAllInitCap(t *testing.T) {
 	data, err = ReadAllInitCap(bytes.NewBufferString("hello world!"), 1024*100)
 	assert.Nil(err)
 	assert.Equal([]byte("hello world!"), data)
+
+	// Exact ContentLength capacity avoids extra slice doubling
+	data, err = ReadAllInitCap(bytes.NewBufferString("12345"), 5)
+	assert.Nil(err)
+	assert.Equal([]byte("12345"), data)
 }
 
 func TestReadAllToBuffer(t *testing.T) {

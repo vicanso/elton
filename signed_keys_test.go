@@ -72,6 +72,7 @@ func TestAtomicSignedKeys(t *testing.T) {
 		"b",
 	}
 	sk = new(AtomicSignedKeys)
+	assert.Nil(sk.Keys())
 	sk.SetKeys(keys)
 	assert.Equal(sk.Keys(), keys)
 	done := make(chan bool)

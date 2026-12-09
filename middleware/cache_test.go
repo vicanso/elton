@@ -27,10 +27,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -93,6 +95,27 @@ func TestGetCacheMaxAge(t *testing.T) {
 			value:     "max-age=10",
 			age:       8,
 			existsAge: 2,
+		},
+		// RFC 9110 case-insensitive directives
+		{
+			key:   elton.HeaderCacheControl,
+			value: "PRIVATE, max-age=60",
+			age:   0,
+		},
+		{
+			key:   elton.HeaderCacheControl,
+			value: "NO-STORE, max-age=60",
+			age:   0,
+		},
+		{
+			key:   elton.HeaderCacheControl,
+			value: `NO-CACHE="Set-Cookie", max-age=60`,
+			age:   0,
+		},
+		{
+			key:   elton.HeaderCacheControl,
+			value: `Public, Max-Age="30", S-MaxAge=15`,
+			age:   15,
 		},
 	}
 
@@ -351,6 +374,31 @@ func TestGetBodyBuffer(t *testing.T) {
 	buffer, err = getBodyBuffer(c, json.Marshal)
 	assert.Nil(err)
 	assert.Equal(bytes.NewBufferString(`{"name":"abc"}`), buffer)
+
+	// Default json/v2 MarshalWrite path (marshal == nil)
+	type sampleStruct struct {
+		Name string `json:"name"`
+	}
+	cV2 := elton.NewContext(nil, nil)
+	cV2.Body = &sampleStruct{Name: "elton-v2"}
+	buffer, err = getBodyBuffer(cV2, nil)
+	assert.Nil(err)
+	assert.Equal(`{"name":"elton-v2"}`, buffer.String())
+
+	// io.WriterTo stream body must not be cached
+	cWT := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cWT.CacheMaxAge(time.Minute)
+	cWT.Body = writerToOnlyStub{}
+	cacheable, age := isCacheable(cWT)
+	assert.False(cacheable)
+	assert.Equal(-2, age)
+}
+
+type writerToOnlyStub struct{}
+
+func (writerToOnlyStub) WriteTo(w io.Writer) (int64, error) {
+	n, err := w.Write([]byte("stream"))
+	return int64(n), err
 }
 
 func TestNewCache(t *testing.T) {
@@ -438,4 +486,289 @@ func TestNewCache(t *testing.T) {
 	assert.Nil(err)
 	assert.Equal(buffer, c.BodyBuffer)
 	assert.Equal("hit", c.GetHeader(HeaderXCache))
+}
+
+func TestCacheVarySingleflightAndEdgeCases(t *testing.T) {
+	assert := assert.New(t)
+
+	t.Run("GetCacheMaxAge edge cases", func(t *testing.T) {
+		assert.Equal(0, GetCacheMaxAge(nil))
+		assert.Equal(0, GetCacheMaxAge(http.Header{
+			elton.HeaderCacheControl: []string{"", " , unknown, max-age=abc, s-maxage="},
+			HeaderAge:                []string{"abc"},
+		}))
+		assert.Equal(5, GetCacheMaxAge(http.Header{
+			elton.HeaderCacheControl: []string{"public, s-maxage=10"},
+			HeaderAge:                []string{"5"},
+		}))
+		assert.Equal(-5, GetCacheMaxAge(http.Header{
+			elton.HeaderCacheControl: []string{"max-age=5"},
+			HeaderAge:                []string{"10"},
+		}))
+	})
+
+	t.Run("serveCacheHitBytes truncated and corrupt cases", func(t *testing.T) {
+		c := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		status, err := serveCacheHitBytes(c, nil, nil)
+		assert.Nil(err)
+		assert.Equal(StatusUnknown, status)
+
+		// Truncated prefix with StatusHit
+		status, err = serveCacheHitBytes(c, []byte{byte(StatusHit), 1, 2}, nil)
+		assert.Nil(err)
+		assert.Equal(StatusHit, status)
+
+		// Truncated after prefix where hdrLen claims more bytes than exist
+		badHdrLen := make([]byte, statusByteSize+createAtByteSize+statusCodeByteSize+headerBytesSize+1)
+		badHdrLen[0] = byte(StatusHit)
+		badHdrLen[statusByteSize+createAtByteSize+statusCodeByteSize+3] = 50
+		status, err = serveCacheHitBytes(c, badHdrLen, nil)
+		assert.Nil(err)
+		assert.Equal(StatusUnknown, status)
+
+		// Corrupt brotli body triggers Decompress error
+		cr := &CacheResponse{
+			Status:      StatusHit,
+			Compression: CompressionBr,
+			CreatedAt:   uint32(time.Now().Unix()),
+			StatusCode:  http.StatusOK,
+			Header:      http.Header{"Content-Type": []string{"text/plain"}},
+			Body:        bytes.NewBuffer([]byte{0xff, 0xff, 0xff}),
+		}
+		_, err = serveCacheHitBytes(c, cr.Bytes(), NewCacheBrCompressor())
+		assert.NotNil(err)
+	})
+
+	t.Run("VaryHeaders key separation", func(t *testing.T) {
+		store := NewPeekLRUStore(32)
+		var upstreamCalls atomic.Int32
+		fn := NewCache(CacheConfig{
+			Store:       store,
+			VaryHeaders: []string{"Accept-Language"},
+		})
+
+		call := func(lang string) string {
+			req := httptest.NewRequest(http.MethodGet, "/greet", nil)
+			if lang != "" {
+				req.Header.Set("Accept-Language", lang)
+			}
+			c := elton.NewContext(httptest.NewRecorder(), req)
+			c.Next = func() error {
+				upstreamCalls.Add(1)
+				c.StatusCode = http.StatusOK
+				c.CacheMaxAge(time.Minute)
+				c.BodyBuffer = bytes.NewBufferString("lang=" + lang)
+				return nil
+			}
+			assert.Nil(fn(c))
+			return c.BodyBuffer.String() + "|" + c.GetHeader(HeaderXCache)
+		}
+
+		assert.Equal("lang=en|fetch", call("en"))
+		assert.Equal("lang=en|hit", call("en"))
+		assert.Equal("lang=zh|fetch", call("zh"))
+		assert.Equal("lang=|fetch", call(""))
+		assert.Equal(int32(3), upstreamCalls.Load())
+	})
+
+	t.Run("Safe Singleflight shares cacheable hits", func(t *testing.T) {
+		store := NewPeekLRUStore(32)
+		fn := NewCache(CacheConfig{
+			Store:      store,
+			Compressor: NewCacheBrCompressor(),
+		})
+		const callers = 16
+		var upstream atomic.Int32
+		entered := make(chan struct{})
+		release := make(chan struct{})
+
+		results := make([]string, callers)
+		caches := make([]string, callers)
+		var wg sync.WaitGroup
+		for i := 0; i < callers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/sf-hit", nil)
+				req.Header.Set(elton.HeaderAcceptEncoding, "br")
+				c := elton.NewContext(httptest.NewRecorder(), req)
+				c.Next = func() error {
+					n := upstream.Add(1)
+					if n == 1 {
+						close(entered)
+						<-release
+					}
+					c.StatusCode = http.StatusOK
+					c.CacheMaxAge(time.Minute)
+					c.Header().Add("Vary", "Accept-Encoding")
+					c.Header().Add("Vary", "Origin")
+					c.SetContentTypeByExt(".json")
+					c.AcquireBodyBuffer().WriteString(`{"shared":"ok","payload":"` + string(bytes.Repeat([]byte{'x'}, 1200)) + `"}`)
+					return nil
+				}
+				assert.Nil(fn(c))
+				caches[idx] = c.GetHeader(HeaderXCache)
+				results[idx] = c.GetHeader(elton.HeaderContentEncoding) + ":" + strconv.Itoa(c.StatusCode)
+			}(i)
+			if i == 0 {
+				<-entered
+				// Stagger until singleflight waiter has entered? Wait concurrently below:
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		assert.Equal(int32(1), upstream.Load())
+		fetchCount, hitCount := 0, 0
+		for i := 0; i < callers; i++ {
+			assert.Equal("br:200", results[i])
+			switch caches[i] {
+			case "fetch":
+				fetchCount++
+			case "hit":
+				hitCount++
+			}
+		}
+		assert.Equal(1, fetchCount)
+		assert.Equal(callers-1, hitCount)
+	})
+
+	t.Run("Safe Singleflight never shares private, Set-Cookie, or hit-for-pass", func(t *testing.T) {
+		for _, mode := range []string{"private", "set-cookie"} {
+			store := NewPeekLRUStore(32)
+			fn := NewCache(CacheConfig{Store: store})
+			var upstream atomic.Int32
+			leaderIn := make(chan struct{})
+			release := make(chan struct{})
+
+			const callers = 6
+			bodies := make([]string, callers)
+			var wg sync.WaitGroup
+			for i := 0; i < callers; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					req := httptest.NewRequest(http.MethodGet, "/priv", nil)
+					c := elton.NewContext(httptest.NewRecorder(), req)
+					c.Next = func() error {
+						n := upstream.Add(1)
+						if n == 1 {
+							close(leaderIn)
+							<-release
+						}
+						if mode == "private" {
+							c.SetHeader(elton.HeaderCacheControl, "private, max-age=60")
+						} else {
+							c.StatusCode = http.StatusOK
+							c.CacheMaxAge(time.Minute)
+							c.SetHeader(elton.HeaderSetCookie, "sid=secret-"+strconv.Itoa(idx))
+						}
+						c.StatusCode = http.StatusOK
+						c.BodyBuffer = bytes.NewBufferString("user-" + strconv.Itoa(idx))
+						return nil
+					}
+					assert.Nil(fn(c))
+					bodies[idx] = c.BodyBuffer.String()
+				}(i)
+				if i == 0 {
+					<-leaderIn
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			close(release)
+			wg.Wait()
+
+			assert.Equal(int32(callers), upstream.Load(), mode)
+			for i := 0; i < callers; i++ {
+				assert.Equal("user-"+strconv.Itoa(i), bodies[i], mode)
+			}
+		}
+	})
+
+	t.Run("Singleflight waiter context cancel, leader error/panic recovery, DisableSingleflight", func(t *testing.T) {
+		store := NewPeekLRUStore(32)
+		fn := NewCache(CacheConfig{Store: store})
+		leaderIn := make(chan struct{})
+		release := make(chan struct{})
+
+		var leaderErr atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/sf-err", nil))
+			c.Next = func() error {
+				close(leaderIn)
+				<-release
+				if leaderErr.Load() {
+					return errors.New("upstream down")
+				}
+				panic("upstream panic")
+			}
+			defer func() { _ = recover() }()
+			_ = fn(c)
+		}()
+
+		<-leaderIn
+		// Waiter with cancelled context unblocks immediately with ctx.Err()
+		ctx, cancel := context.WithCancel(context.Background())
+		reqWait := httptest.NewRequest(http.MethodGet, "/sf-err", nil).WithContext(ctx)
+		cWait := elton.NewContext(httptest.NewRecorder(), reqWait)
+		cWait.Next = func() error { return nil }
+		go func() {
+			time.Sleep(10 * time.Millisecond)
+			cancel()
+		}()
+		err := fn(cWait)
+		assert.ErrorIs(err, context.Canceled)
+
+		// Leader recovers/cleans up map even after panic, so subsequent request works
+		close(release)
+		wg.Wait()
+
+		// Subsequent request sees clean map and fetches normally
+		cAfter := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/sf-err", nil))
+		cAfter.Next = func() error {
+			cAfter.StatusCode = http.StatusOK
+			cAfter.CacheMaxAge(time.Minute)
+			cAfter.BodyBuffer = bytes.NewBufferString("recovered")
+			return nil
+		}
+		assert.Nil(fn(cAfter))
+		assert.Equal("recovered", cAfter.BodyBuffer.String())
+
+		// DisableSingleflight runs concurrent misses independently
+		noSF := NewCache(CacheConfig{
+			Store:               NewPeekLRUStore(32),
+			DisableSingleflight: true,
+		})
+		var calls atomic.Int32
+		allEntered := make(chan struct{})
+		rel2 := make(chan struct{})
+		var wg2 sync.WaitGroup
+		const noSFCallers = 4
+		for i := 0; i < noSFCallers; i++ {
+			wg2.Add(1)
+			go func() {
+				defer wg2.Done()
+				c := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/nosf", nil))
+				c.Next = func() error {
+					if calls.Add(1) == noSFCallers {
+						close(allEntered)
+					}
+					<-rel2
+					c.StatusCode = http.StatusOK
+					c.CacheMaxAge(time.Minute)
+					c.BodyBuffer = bytes.NewBufferString("ok")
+					return nil
+				}
+				assert.Nil(noSF(c))
+			}()
+		}
+		<-allEntered
+		close(rel2)
+		wg2.Wait()
+		assert.Equal(int32(noSFCallers), calls.Load())
+	})
 }

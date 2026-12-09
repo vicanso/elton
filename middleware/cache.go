@@ -26,12 +26,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"io"
+	"math"
 	"net/http"
-	"regexp"
-	"slices"
+	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vicanso/elton/v2"
@@ -48,8 +50,12 @@ type CacheConfig struct {
 	Compressor CacheCompressor
 	// GetKey get the key for request
 	GetKey func(*elton.Context) string
+	// VaryHeaders additional request header names appended to the default cache key (when GetKey is nil)
+	VaryHeaders []string
+	// DisableSingleflight disables singleflight coalescing on concurrent cache misses
+	DisableSingleflight bool
 	// Marshal marshal function for cache, if BodyBuffer is nil,
-	// the body will be marshaled to body buffer. The default marshal function will be json.Marshal
+	// the body will be marshaled to body buffer. Defaults to Go 1.27 encoding/json/v2 MarshalWrite.
 	Marshal func(any) ([]byte, error)
 	// IgnoreHeaders ignore the headers for cache
 	IgnoreHeaders []string
@@ -87,9 +93,13 @@ var defaultIgnoreHeaders = []string{
 }
 
 var (
-	noCacheReg = regexp.MustCompile(`no-cache|no-store|private`)
-	sMaxAgeReg = regexp.MustCompile(`s-maxage=(\d+)`)
-	maxAgeReg  = regexp.MustCompile(`max-age=(\d+)`)
+	canonCacheSetCookie   = textproto.CanonicalMIMEHeaderKey(elton.HeaderSetCookie)
+	canonCacheControl     = textproto.CanonicalMIMEHeaderKey(elton.HeaderCacheControl)
+	canonCacheAge         = textproto.CanonicalMIMEHeaderKey(HeaderAge)
+	canonCacheEncoding    = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentEncoding)
+	canonCacheContentType = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentType)
+	canonCacheXCache      = textproto.CanonicalMIMEHeaderKey(HeaderXCache)
+	canonCacheAcceptEnc   = textproto.CanonicalMIMEHeaderKey(elton.HeaderAcceptEncoding)
 )
 
 // IsPassCacheMethod is the method pass cache
@@ -105,8 +115,11 @@ func isCacheable(c *elton.Context) (bool, int) {
 	if c.IsReaderBody() {
 		return false, -2
 	}
+	if _, ok := c.Body.(io.WriterTo); ok {
+		return false, -2
+	}
 	// 如果有content-encoding，不缓存
-	if c.GetHeader(elton.HeaderContentEncoding) != "" {
+	if v := c.Header()[canonCacheEncoding]; len(v) > 0 && v[0] != "" {
 		return false, -2
 	}
 	// 如果未设置数据
@@ -120,43 +133,107 @@ func isCacheable(c *elton.Context) (bool, int) {
 	return cacheAge > 0, cacheAge
 }
 
+func parseDirectiveDigits(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	n := 0
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch < '0' || ch > '9' {
+			break
+		}
+		d := int(ch - '0')
+		if n > (math.MaxInt-d)/10 {
+			return math.MaxInt, true
+		}
+		n = n*10 + d
+		digits++
+	}
+	return n, digits > 0
+}
+
 // GetCacheMaxAge returns the age of cache,
-// get value from cache-control(s-maxage or max-age)
+// get value from cache-control(s-maxage or max-age) without allocations.
 func GetCacheMaxAge(header http.Header) int {
-	// 如果有设置cookie，则为不可缓存
-	if header.Get(elton.HeaderSetCookie) != "" {
+	if header == nil {
 		return 0
 	}
-	// 如果没有设置cache-control，则不可缓存
-	cc := strings.Join(header.Values(elton.HeaderCacheControl), ",")
-	if cc == "" {
+	// 如果有设置cookie，则为不可缓存
+	if v := header[canonCacheSetCookie]; len(v) > 0 && v[0] != "" {
+		return 0
+	}
+	ccValues := header[canonCacheControl]
+	if len(ccValues) == 0 {
 		return 0
 	}
 
-	// 如果设置不可缓存，返回0
-	if noCacheReg.MatchString(cc) {
-		return 0
-	}
-	// 优先从s-maxage中获取
-	var maxAge = 0
-	result := sMaxAgeReg.FindStringSubmatch(cc)
-	if len(result) == 2 {
-		maxAge, _ = strconv.Atoi(result[1])
-	} else {
-		// 从max-age中获取缓存时间
-		result = maxAgeReg.FindStringSubmatch(cc)
-		if len(result) == 2 {
-			maxAge, _ = strconv.Atoi(result[1])
+	hasSMaxAge := false
+	sMaxAge := 0
+	hasMaxAge := false
+	maxAge := 0
+
+	for _, cc := range ccValues {
+		if cc == "" {
+			continue
+		}
+		rest := cc
+		for rest != "" {
+			var part string
+			if comma := strings.IndexByte(rest, ','); comma >= 0 {
+				part, rest = rest[:comma], rest[comma+1:]
+			} else {
+				part, rest = rest, ""
+			}
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			name, val, hasEq := strings.Cut(part, "=")
+			name = strings.TrimSpace(name)
+			if strings.EqualFold(name, "no-cache") ||
+				strings.EqualFold(name, "no-store") ||
+				strings.EqualFold(name, "private") {
+				return 0
+			}
+			if !hasEq {
+				continue
+			}
+			val = strings.TrimSpace(val)
+			if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+				val = val[1 : len(val)-1]
+			}
+			if !hasSMaxAge && strings.EqualFold(name, "s-maxage") {
+				if v, ok := parseDirectiveDigits(val); ok {
+					sMaxAge = v
+					hasSMaxAge = true
+				}
+				continue
+			}
+			if !hasMaxAge && strings.EqualFold(name, "max-age") {
+				if v, ok := parseDirectiveDigits(val); ok {
+					maxAge = v
+					hasMaxAge = true
+				}
+			}
 		}
 	}
 
-	// 如果有设置了 age 字段，则最大缓存时长减少
-	if age := header.Get(HeaderAge); age != "" {
-		v, _ := strconv.Atoi(age)
-		maxAge -= v
+	result := 0
+	if hasSMaxAge {
+		result = sMaxAge
+	} else if hasMaxAge {
+		result = maxAge
 	}
 
-	return maxAge
+	// 如果有设置了 age 字段，则最大缓存时长减少
+	if ageVals := header[canonCacheAge]; len(ageVals) > 0 && ageVals[0] != "" {
+		v, _ := strconv.Atoi(ageVals[0])
+		result -= v
+	}
+
+	return result
 }
 
 const (
@@ -201,9 +278,7 @@ func (cp *CacheResponse) Bytes(ignoreHeaders ...string) []byte {
 			byte(cp.Status),
 		}
 	}
-	// 拼接为新的slice，避免对入参底层数组的并发写
-	ignoreHeaders = slices.Concat(ignoreHeaders, defaultIgnoreHeaders)
-	headers := NewHTTPHeaders(cp.Header, ignoreHeaders...)
+	headers := newHTTPHeadersWithExtraIgnore(cp.Header, ignoreHeaders, defaultIgnoreHeaders)
 	headersLength := len(headers)
 	// 1个字节保存状态
 	// 4个字节保存创建时间
@@ -271,11 +346,21 @@ func (cp *CacheResponse) GetBody(acceptEncoding string, compressor CacheCompress
 func (cp *CacheResponse) SetBody(c *elton.Context, compressor CacheCompressor) error {
 	// 如果body不为空
 	if cp.Body != nil && cp.Body.Len() != 0 {
-		body, encoding, err := cp.GetBody(c.GetRequestHeader(elton.HeaderAcceptEncoding), compressor)
+		var acceptEnc string
+		if c.Request.Header != nil {
+			if vals := c.Request.Header[canonCacheAcceptEnc]; len(vals) > 0 {
+				acceptEnc = vals[0]
+			}
+		}
+		body, encoding, err := cp.GetBody(acceptEnc, compressor)
 		if err != nil {
 			return err
 		}
-		c.SetHeader(elton.HeaderContentEncoding, encoding)
+		if encoding == "" {
+			delete(c.Header(), canonCacheEncoding)
+		} else {
+			c.Header()[canonCacheEncoding] = []string{encoding}
+		}
 		c.BodyBuffer = body
 	}
 	return nil
@@ -355,15 +440,124 @@ func cacheDefaultGetKey(c *elton.Context) string {
 	return c.Request.Method + " " + c.Request.RequestURI
 }
 
+func makeCacheKeyFunc(varyHeaders []string) func(*elton.Context) string {
+	if len(varyHeaders) == 0 {
+		return cacheDefaultGetKey
+	}
+	canonVary := make([]string, len(varyHeaders))
+	for i, h := range varyHeaders {
+		canonVary[i] = textproto.CanonicalMIMEHeaderKey(h)
+	}
+	return func(c *elton.Context) string {
+		var sb strings.Builder
+		sb.Grow(64)
+		sb.WriteString(c.Request.Method)
+		sb.WriteByte(' ')
+		sb.WriteString(c.Request.RequestURI)
+		reqHdr := c.Request.Header
+		for _, ch := range canonVary {
+			sb.WriteByte(0)
+			if reqHdr != nil {
+				if vals := reqHdr[ch]; len(vals) > 0 {
+					sb.WriteString(vals[0])
+				}
+			}
+		}
+		return sb.String()
+	}
+}
+
 func getBodyBuffer(c *elton.Context, marshal func(any) ([]byte, error)) (*bytes.Buffer, error) {
 	if c.BodyBuffer != nil {
 		return c.BodyBuffer, nil
+	}
+	if marshal == nil {
+		var buf bytes.Buffer
+		if err := jsonv2.MarshalWrite(&buf, c.Body); err != nil {
+			return nil, err
+		}
+		return &buf, nil
 	}
 	buf, err := marshal(c.Body)
 	if err != nil {
 		return nil, err
 	}
 	return bytes.NewBuffer(buf), nil
+}
+
+type cacheFlight struct {
+	done   chan struct{}
+	data   []byte
+	shared bool
+}
+
+func serveCacheHitBytes(c *elton.Context, data []byte, compressor CacheCompressor) (CacheStatus, error) {
+	dataSize := len(data)
+	if dataSize < statusByteSize {
+		return StatusUnknown, nil
+	}
+	prefixSize := statusByteSize + createAtByteSize + statusCodeByteSize + headerBytesSize
+	if dataSize < prefixSize {
+		return CacheStatus(data[0]), nil
+	}
+	status := CacheStatus(data[0])
+	if status != StatusHit {
+		return status, nil
+	}
+	offset := statusByteSize
+	createdAt := binary.BigEndian.Uint32(data[offset:])
+	offset += createAtByteSize
+	statusCode := int(binary.BigEndian.Uint16(data[offset:]))
+	offset += statusCodeByteSize
+	hdrSize := int(binary.BigEndian.Uint32(data[offset:]))
+	offset += headerBytesSize
+
+	if dataSize < offset+hdrSize+compressionBytesSize {
+		return StatusUnknown, nil
+	}
+	hs := HTTPHeaders(data[offset : offset+hdrSize])
+	offset += hdrSize
+	compression := CompressionType(data[offset])
+	offset += compressionBytesSize
+	body := data[offset:]
+
+	respHdr := c.Header()
+	respHdr[canonCacheXCache] = []string{"hit"}
+	age := uint32(time.Now().Unix()) - createdAt
+	respHdr[canonCacheAge] = []string{strconv.Itoa(int(age))}
+	c.StatusCode = statusCode
+	delete(respHdr, canonCacheControl)
+	hs.mergeTo(respHdr)
+
+	if len(body) != 0 {
+		if compressor != nil && compression == compressor.Compression() {
+			encoding := compressor.Encoding()
+			var acceptEnc string
+			if c.Request.Header != nil {
+				if vals := c.Request.Header[canonCacheAcceptEnc]; len(vals) > 0 {
+					acceptEnc = vals[0]
+				}
+			}
+			if strings.Contains(acceptEnc, encoding) {
+				respHdr[canonCacheEncoding] = []string{encoding}
+				buf := c.AcquireBodyBuffer()
+				buf.Write(body)
+				return StatusHit, nil
+			}
+			// Decompress directly from slice via bytes.NewBuffer (zero extra copy).
+			decompressed, err := compressor.Decompress(bytes.NewBuffer(body))
+			if err != nil {
+				return StatusHit, err
+			}
+			delete(respHdr, canonCacheEncoding)
+			c.BodyBuffer = decompressed
+			return StatusHit, nil
+		}
+		delete(respHdr, canonCacheEncoding)
+		buf := c.AcquireBodyBuffer()
+		buf.Write(body)
+	}
+	return StatusHit, nil
 }
 
 // NewCache return a new cache middleware.
@@ -375,6 +569,10 @@ func getBodyBuffer(c *elton.Context, marshal func(any) ([]byte, error)) (*bytes.
 //   - hit: 命中缓存，直接以缓存数据响应，不再执行后续中间件。
 //   - hit-for-pass: 此前已确认该URL响应不可缓存，直接透传至后续中间件，
 //     避免在TTL内反复尝试缓存判定。
+//
+// 默认开启安全 Singleflight：并发 miss 同 key 时仅首个请求回源，且仅当回源结果
+// 为可缓存的 StatusHit 时才共享给等待者；若为 hit-for-pass（如 Set-Cookie/private）
+// 或回源出错/panic，等待者各自独立回源。可通过 DisableSingleflight 关闭。
 //
 // 仅 GET/HEAD 请求走缓存逻辑，其它method直接透传。
 func NewCache(config CacheConfig) elton.Handler {
@@ -389,14 +587,73 @@ func NewCache(config CacheConfig) elton.Handler {
 	}
 	getKey := config.GetKey
 	if getKey == nil {
-		getKey = cacheDefaultGetKey
+		getKey = makeCacheKeyFunc(config.VaryHeaders)
 	}
 	marshal := config.Marshal
-	if marshal == nil {
-		marshal = json.Marshal
-	}
 	ignoreHeaders := config.IgnoreHeaders
 	compressor := config.Compressor
+	singleflightEnabled := !config.DisableSingleflight
+
+	var flightsMu sync.Mutex
+	var flights map[string]*cacheFlight
+	if singleflightEnabled {
+		flights = make(map[string]*cacheFlight)
+	}
+
+	fetchAndStore := func(ctx context.Context, c *elton.Context, key string, flight *cacheFlight) error {
+		c.Header()[canonCacheXCache] = []string{"fetch"}
+		err := c.Next()
+		if err != nil {
+			return err
+		}
+		cacheable, cacheAge := isCacheable(c)
+		// 不可缓存：绝对不通过 singleflight 共享给其他等待者
+		if !cacheable {
+			return store.Set(ctx, key, hitForPassData, hitForPassTTL)
+		}
+
+		buffer, err := getBodyBuffer(c, marshal)
+		if err != nil {
+			return err
+		}
+		compressionType := CompressionNone
+		if compressor != nil {
+			var ct string
+			if v := c.Header()[canonCacheContentType]; len(v) > 0 {
+				ct = v[0]
+			}
+			if compressor.IsValid(ct, buffer.Len()) {
+				// 符合压缩条件
+				buffer, compressionType, err = compressor.Compress(buffer)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
+		cacheResp := &CacheResponse{
+			// 状态设置为hit
+			Status:      StatusHit,
+			Compression: compressionType,
+			CreatedAt:   uint32(time.Now().Unix()),
+			StatusCode:  c.StatusCode,
+			Header:      c.Header(),
+			Body:        buffer,
+		}
+		data := cacheResp.Bytes(ignoreHeaders...)
+		// 如果想忽略store的错误，则自定义store时，
+		// 不要返回出错则可
+		err = store.Set(ctx, key, data, time.Duration(cacheAge)*time.Second)
+		if err != nil {
+			return err
+		}
+		if flight != nil {
+			flight.data = data
+			flight.shared = true
+		}
+		return cacheResp.SetBody(c, compressor)
+	}
+
 	return func(c *elton.Context) error {
 		if skipper(c) {
 			return c.Next()
@@ -410,65 +667,57 @@ func NewCache(config CacheConfig) elton.Handler {
 		if err != nil {
 			return err
 		}
-		cacheResp := NewCacheResponse(data)
-		switch cacheResp.Status {
-		// 如果是hit for pass，直接转至后续中间件
+		status, hitErr := serveCacheHitBytes(c, data, compressor)
+		if hitErr != nil {
+			return hitErr
+		}
+		switch status {
 		case StatusHitForPass:
-			c.SetHeader(HeaderXCache, "hit-for-pass")
+			c.Header()[canonCacheXCache] = []string{"hit-for-pass"}
 			return c.Next()
-		// 如果获取到数据，则直接响应，不需要next转至后续中间件
 		case StatusHit:
-			c.SetHeader(HeaderXCache, "hit")
-			age := uint32(time.Now().Unix()) - cacheResp.CreatedAt
-			c.SetHeader(HeaderAge, strconv.Itoa(int(age)))
-			c.StatusCode = cacheResp.StatusCode
-			// 要先清除原有的响应头中的Cache-Control
-			c.SetHeader(elton.HeaderCacheControl, "")
-			c.MergeHeader(cacheResp.Header)
-			return cacheResp.SetBody(c, compressor)
-		}
-		c.SetHeader(HeaderXCache, "fetch")
-		err = c.Next()
-		if err != nil {
-			return err
-		}
-		cacheable, cacheAge := isCacheable(c)
-		// 不可缓存
-		if !cacheable {
-			// 对于fetch请求，不能缓存的设置hit for pass
-			return store.Set(ctx, key, hitForPassData, hitForPassTTL)
+			return nil
 		}
 
-		buffer, err := getBodyBuffer(c, marshal)
-		if err != nil {
-			return err
+		if !singleflightEnabled {
+			return fetchAndStore(ctx, c, key, nil)
 		}
-		compressionType := CompressionNone
-		if compressor != nil &&
-			compressor.IsValid(c.GetHeader(elton.HeaderContentType), buffer.Len()) {
-			// 符合压缩条件
-			buffer, compressionType, err = compressor.Compress(buffer)
-			if err != nil {
-				return err
+
+		flightsMu.Lock()
+		if existing, ok := flights[key]; ok {
+			flightsMu.Unlock()
+			select {
+			case <-existing.done:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
+			if existing.shared {
+				sharedStatus, sErr := serveCacheHitBytes(c, existing.data, compressor)
+				if sErr != nil {
+					return sErr
+				}
+				if sharedStatus == StatusHit {
+					return nil
+				}
+			}
+			// Leader produced hit-for-pass, error, or panic: independently call downstream.
+			c.Header()[canonCacheXCache] = []string{"fetch"}
+			return c.Next()
 		}
 
-		cacheResp = &CacheResponse{
-			// 状态设置为hit
-			Status:      StatusHit,
-			Compression: compressionType,
-			CreatedAt:   uint32(time.Now().Unix()),
-			StatusCode:  c.StatusCode,
-			Header:      c.Header(),
-			Body:        buffer,
-		}
-		data = cacheResp.Bytes(ignoreHeaders...)
-		// 如果想忽略store的错误，则自定义store时，
-		// 不要返回出错则可
-		err = store.Set(ctx, key, data, time.Duration(cacheAge)*time.Second)
-		if err != nil {
-			return err
-		}
-		return cacheResp.SetBody(c, compressor)
+		f := &cacheFlight{done: make(chan struct{})}
+		flights[key] = f
+		flightsMu.Unlock()
+
+		defer func() {
+			flightsMu.Lock()
+			if flights[key] == f {
+				delete(flights, key)
+			}
+			flightsMu.Unlock()
+			close(f.done)
+		}()
+
+		return fetchAndStore(ctx, c, key, f)
 	}
 }

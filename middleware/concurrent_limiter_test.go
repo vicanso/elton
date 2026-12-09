@@ -127,18 +127,19 @@ func TestConcurrentLimiter(t *testing.T) {
 			}),
 			err: hes.Wrap(errors.New("lock error")),
 		},
-		// global concurrency limit 1(fail)
+		// global concurrency limit 1(allows 1st request, rejects 2nd concurrent)
 		{
 			newContext: func() *elton.Context {
 				req := httptest.NewRequest("POST", "/users/login?type=1", nil)
 				resp := httptest.NewRecorder()
 				c := elton.NewContext(resp, req)
+				c.Next = next
 				return c
 			},
 			fn: NewGlobalConcurrentLimiter(GlobalConcurrentLimiterConfig{
 				Max: 1,
 			}),
-			err: ErrTooManyRequests,
+			err: skipErr,
 		},
 		// global concurrency limit 2(success)
 		{
@@ -178,4 +179,33 @@ func TestConcurrentLimiter(t *testing.T) {
 		err := tt.fn(c)
 		assert.Equal(tt.err, err)
 	}
+
+	// Max == 0 panics
+	assert.Panics(func() {
+		NewGlobalConcurrentLimiter(GlobalConcurrentLimiterConfig{Max: 0})
+	})
+
+	// Max: 1 allows first request and rejects concurrent second request
+	limiter := NewGlobalConcurrentLimiter(GlobalConcurrentLimiterConfig{Max: 1})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		c1 := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		c1.Next = func() error {
+			close(started)
+			<-release
+			return nil
+		}
+		assert.Nil(limiter(c1))
+	}()
+	<-started
+	c2 := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	c2.Next = next
+	assert.Equal(ErrTooManyRequests, limiter(c2))
+	assert.Equal("too many requests", ErrTooManyRequests.Message)
+	close(release)
+	wg.Wait()
 }

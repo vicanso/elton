@@ -88,6 +88,8 @@ func TestCORS(t *testing.T) {
 		assert.Equal("POST, GET", c.GetHeader(headerAccessControlAllowMethods))
 		assert.Equal("Content-Type, X-Token", c.GetHeader(headerAccessControlAllowHeaders))
 		assert.Equal("3600", c.GetHeader(headerAccessControlMaxAge))
+		assert.Contains(c.Header().Values(headerVary), headerAccessControlRequestMethod)
+		assert.Contains(c.Header().Values(headerVary), headerAccessControlRequestHeaders)
 	})
 
 	t.Run("allow origin func", func(t *testing.T) {
@@ -119,10 +121,19 @@ func TestCORS(t *testing.T) {
 		assert.Empty(c.GetHeader(headerAccessControlAllowOrigin))
 	})
 
-	t.Run("credentials with star echoes origin", func(t *testing.T) {
+	t.Run("credentials with star panics and AllowOriginFunc allows credentials", func(t *testing.T) {
 		assert := assert.New(t)
+		assert.Panics(func() {
+			NewCORS(CORSConfig{
+				AllowOrigins:     []string{"*"},
+				AllowCredentials: true,
+			})
+		})
+
 		fn := NewCORS(CORSConfig{
-			AllowOrigins:     []string{"*"},
+			AllowOriginFunc: func(o string) bool {
+				return o == "https://app.example"
+			},
 			AllowCredentials: true,
 		})
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -131,5 +142,6 @@ func TestCORS(t *testing.T) {
 		c.Next = next
 		_ = fn(c)
 		assert.Equal("https://app.example", c.GetHeader(headerAccessControlAllowOrigin))
+		assert.Equal("true", c.GetHeader(headerAccessControlAllowCredentials))
 	})
 }

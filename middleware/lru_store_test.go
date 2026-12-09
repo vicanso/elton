@@ -24,6 +24,8 @@ package middleware
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,6 +67,59 @@ func TestPeekLRUStore(t *testing.T) {
 	buf, err = store.Get(ctx, "missing")
 	assert.Nil(err)
 	assert.Empty(buf)
+}
+
+func TestLRUStoreMaxBytesAndConcurrent(t *testing.T) {
+	assert := assert.New(t)
+	ctx := context.Background()
+
+	// Entry size = len(data) + 4 (expiredByteSize)
+	store := NewLRUStoreWithConfig(LRUStoreConfig{
+		MaxEntries: 100,
+		MaxBytes:   40,
+		UsePeek:    true,
+	})
+
+	// Entry > MaxBytes must be skipped without adding to store
+	assert.Nil(store.Set(ctx, "too-big", make([]byte, 37), time.Minute))
+	assert.Equal(0, store.Len())
+	assert.Equal(int64(0), store.Bytes())
+
+	// Add two 16-byte entries (each stored as 20 bytes -> total 40 bytes)
+	assert.Nil(store.Set(ctx, "k1", make([]byte, 16), time.Minute))
+	assert.Nil(store.Set(ctx, "k2", make([]byte, 16), time.Minute))
+	assert.Equal(2, store.Len())
+	assert.Equal(int64(40), store.Bytes())
+
+	// Overwrite k1 with 8-byte payload (12 bytes stored): updates currBytes cleanly
+	assert.Nil(store.Set(ctx, "k1", make([]byte, 8), time.Minute))
+	assert.Equal(2, store.Len())
+	assert.Equal(int64(32), store.Bytes())
+
+	// Add k3 (20 bytes -> 52 > 40): oldest ("k2") evicted, leaving k1 (12) + k3 (20) = 32
+	assert.Nil(store.Set(ctx, "k3", make([]byte, 16), time.Minute))
+	assert.Equal(2, store.Len())
+	assert.Equal(int64(32), store.Bytes())
+	gotK2, err := store.Get(ctx, "k2")
+	assert.Nil(err)
+	assert.Nil(gotK2)
+
+	// Concurrent Get/Set under -race
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := []byte(fmt.Sprintf("val-%d", id))
+			for i := 0; i < 40; i++ {
+				k := fmt.Sprintf("key-%d", (id+i)%5)
+				_ = store.Set(ctx, k, payload, time.Minute)
+				_, _ = store.Get(ctx, k)
+			}
+		}(g)
+	}
+	wg.Wait()
+	assert.LessOrEqual(store.Bytes(), int64(40))
 }
 
 func BenchmarkLRUStore(b *testing.B) {

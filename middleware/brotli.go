@@ -25,6 +25,7 @@ package middleware
 import (
 	"bytes"
 	"io"
+	"sync"
 
 	"github.com/andybalholm/brotli"
 	"github.com/vicanso/elton/v2"
@@ -35,6 +36,51 @@ const (
 	maxBrQuality     = 11
 	defaultBrQuality = 6
 )
+
+var brotliWriterPools [maxBrQuality + 1]sync.Pool
+
+type pooledBrotliReader struct {
+	br bytes.Reader
+	r  *brotli.Reader
+}
+
+var brotliReaderPool = sync.Pool{
+	New: func() any {
+		return &pooledBrotliReader{
+			r: brotli.NewReader(nil),
+		}
+	},
+}
+
+func normalizeBrotliLevel(level int) int {
+	if level < 0 {
+		return 0
+	}
+	if level > maxBrQuality {
+		return maxBrQuality
+	}
+	return level
+}
+
+func acquireBrotliWriter(dst io.Writer, level int) *brotli.Writer {
+	lvl := normalizeBrotliLevel(level)
+	pool := &brotliWriterPools[lvl]
+	if v := pool.Get(); v != nil {
+		w := v.(*brotli.Writer)
+		w.Reset(dst)
+		return w
+	}
+	return brotli.NewWriterLevel(dst, lvl)
+}
+
+func releaseBrotliWriter(w *brotli.Writer, level int) {
+	if w == nil {
+		return
+	}
+	lvl := normalizeBrotliLevel(level)
+	w.Reset(io.Discard)
+	brotliWriterPools[lvl].Put(w)
+}
 
 type (
 	// BrCompressor brotli compress
@@ -75,14 +121,16 @@ func (b *BrCompressor) Accept(c *elton.Context, bodySize int) (acceptable bool, 
 
 // BrotliCompress compress data by brotli
 func BrotliCompress(buf []byte, level int) (*bytes.Buffer, error) {
-	buffer := new(bytes.Buffer)
-	w := brotli.NewWriterLevel(buffer, level)
+	buffer := bytes.NewBuffer(make([]byte, 0, max(128, len(buf)/2)))
+	w := acquireBrotliWriter(buffer, level)
 	_, err := w.Write(buf)
 	if err != nil {
+		releaseBrotliWriter(w, level)
 		return nil, err
 	}
 	// 直接调用close触发数据的flush
 	err = w.Close()
+	releaseBrotliWriter(w, level)
 	if err != nil {
 		return nil, err
 	}
@@ -91,12 +139,21 @@ func BrotliCompress(buf []byte, level int) (*bytes.Buffer, error) {
 
 // BrotliDecompress decompress data of brotli
 func BrotliDecompress(buf []byte) (*bytes.Buffer, error) {
-	r := brotli.NewReader(bytes.NewBuffer(buf))
-	data, err := io.ReadAll(r)
+	p := brotliReaderPool.Get().(*pooledBrotliReader)
+	p.br.Reset(buf)
+	if err := p.r.Reset(&p.br); err != nil {
+		p.br.Reset(nil)
+		brotliReaderPool.Put(p)
+		return nil, err
+	}
+	out := bytes.NewBuffer(make([]byte, 0, max(256, len(buf)*2)))
+	_, err := out.ReadFrom(p.r)
+	p.br.Reset(nil)
+	brotliReaderPool.Put(p)
 	if err != nil {
 		return nil, err
 	}
-	return bytes.NewBuffer(data), nil
+	return out, nil
 }
 
 // Compress brotli compress
@@ -110,18 +167,12 @@ func (b *BrCompressor) Compress(buf []byte, levels ...int) (*bytes.Buffer, error
 
 // Pipe brotli pipe
 func (b *BrCompressor) Pipe(c *elton.Context) (err error) {
-	r := c.Body.(io.Reader)
-	closer, ok := c.Body.(io.Closer)
-	if ok {
-		defer func() {
-			_ = closer.Close()
-		}()
-	}
-	w := brotli.NewWriterLevel(c.Response, b.getLevel())
+	level := b.getLevel()
+	w := acquireBrotliWriter(c.Response, level)
 
 	defer func() {
 		_ = w.Close()
+		releaseBrotliWriter(w, level)
 	}()
-	_, err = io.Copy(w, r)
-	return
+	return pipeBodyToWriter(c, w)
 }

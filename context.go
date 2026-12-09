@@ -30,6 +30,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -93,6 +94,18 @@ type (
 		handlerNames []string
 		// activeTrace is non-nil only for the current traced request.
 		activeTrace *Trace
+		// allowHeader stores the Allow header value for 405 Method Not Allowed terminal handler.
+		allowHeader string
+		// redirectTarget stores the normalized target path for 301 trailing-slash redirect terminal handler.
+		redirectTarget string
+		// writtenBytes accumulates bytes written to Response across body/stream/wrapper paths.
+		writtenBytes int64
+		// traceVal / traceBuf / traceInfosBuf back EnableTrace per-request without heap allocs.
+		traceVal      Trace
+		traceBuf      []TraceInfo
+		traceInfosBuf TraceInfos
+		// respBuf is a Context-owned response buffer reused across requests up to maxPooledBufferCap.
+		respBuf bytes.Buffer
 	}
 )
 
@@ -154,9 +167,18 @@ func (c *Context) chainNext() error {
 		return fn(c)
 	}
 	startedAt := time.Now()
-	info := &TraceInfo{
-		Name:       name,
-		Middleware: true,
+	var info *TraceInfo
+	if c.handlerIndex < len(c.traceBuf) {
+		info = &c.traceBuf[c.handlerIndex]
+		*info = TraceInfo{
+			Name:       name,
+			Middleware: true,
+		}
+	} else {
+		info = &TraceInfo{
+			Name:       name,
+			Middleware: true,
+		}
 	}
 	c.activeTrace.Add(info)
 	err := fn(c)
@@ -171,18 +193,34 @@ func (c *Context) Reset() {
 	c.Committed = false
 	c.ID = ""
 	c.Route = ""
-	c.initBoundNext()
-	c.Next = c.boundNext
+	if c.boundNext == nil {
+		c.initBoundNext()
+	} else {
+		c.Next = c.boundNext
+	}
 	c.handlers = nil
 	c.handlerIndex = -1
-	if c.handlerNames != nil {
-		c.handlerNames = c.handlerNames[:0]
-	}
+	c.handlerNames = nil
 	c.activeTrace = nil
+	c.allowHeader = ""
+	c.redirectTarget = ""
+	c.writtenBytes = 0
+	c.traceVal = Trace{}
+	if c.traceBuf != nil {
+		c.traceBuf = c.traceBuf[:0]
+	}
+	if c.traceInfosBuf != nil {
+		c.traceInfosBuf = c.traceInfosBuf[:0]
+	}
 	c.Params.Reset()
 	c.StatusCode = 0
 	c.Body = nil
 	c.BodyBuffer = nil
+	if c.respBuf.Cap() > maxPooledBufferCap {
+		c.respBuf = bytes.Buffer{}
+	} else {
+		c.respBuf.Reset()
+	}
 	c.RequestBody = nil
 	// Reuse store map to avoid per-request make when handlers use Set/Get.
 	if c.m != nil {
@@ -196,8 +234,14 @@ func (c *Context) Reset() {
 
 // GetRemoteAddr returns the remote addr of request
 func GetRemoteAddr(req *http.Request) string {
-	remoteAddr, _, _ := net.SplitHostPort(req.RemoteAddr)
-	return remoteAddr
+	remoteAddr, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err == nil {
+		return remoteAddr
+	}
+	if addr, addrErr := netip.ParseAddr(req.RemoteAddr); addrErr == nil {
+		return addr.String()
+	}
+	return ""
 }
 
 // RemoteAddr returns the remote addr of request
@@ -242,6 +286,60 @@ func lastPublicCSVField(s string) string {
 	return first
 }
 
+func isTrustedProxy(ip string, proxies []netip.Prefix) bool {
+	if len(proxies) == 0 || ip == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range proxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTrustedClientIP(req *http.Request, proxies []netip.Prefix) string {
+	remote := GetRemoteAddr(req)
+	if !isTrustedProxy(remote, proxies) {
+		return remote
+	}
+	h := req.Header
+	if xff := h.Get(HeaderXForwardedFor); xff != "" {
+		first := ""
+		pos := len(xff)
+		for pos > 0 {
+			comma := strings.LastIndexByte(xff[:pos], ',')
+			var part string
+			if comma >= 0 {
+				part = strings.TrimSpace(xff[comma+1 : pos])
+				pos = comma
+			} else {
+				part = strings.TrimSpace(xff[:pos])
+				pos = 0
+			}
+			if part == "" {
+				continue
+			}
+			first = part
+			if !isTrustedProxy(part, proxies) {
+				return part
+			}
+		}
+		if first != "" {
+			return first
+		}
+	}
+	if xri := strings.TrimSpace(h.Get(HeaderXRealIP)); xri != "" {
+		return xri
+	}
+	return remote
+}
+
 // GetRealIP returns the real ip of request,
 // it will get ip from x-forwarded-for from request header,
 // if not exists then it will get ip from x-real-ip from request header,
@@ -260,12 +358,15 @@ func GetRealIP(req *http.Request) string {
 }
 
 // RealIP returns the real ip of request,
-// it will get ip from x-forwarded-for from request header,
-// if not exists then it will get ip from x-real-ip from request header,
-// if not exists then it will use remote addr.
+// when Elton.TrustedProxies is configured (non-nil), forwarded headers are only trusted
+// when RemoteAddr matches a configured proxy CIDR/IP.
 func (c *Context) RealIP() string {
 	if c.realIP == "" {
-		c.realIP = GetRealIP(c.Request)
+		if c.elton != nil && c.elton.TrustedProxies != nil {
+			c.realIP = extractTrustedClientIP(c.Request, c.elton.TrustedProxies)
+		} else {
+			c.realIP = GetRealIP(c.Request)
+		}
 	}
 	return c.realIP
 }
@@ -291,26 +392,29 @@ func GetClientIP(req *http.Request) string {
 }
 
 // ClientIP returns the client ip of request,
-// it will get ip from x-forwared-for from request header and get the first public ip,
-// if not exists then it will get ip from x-real-ip from request header,
-// if not exists then it will use remote addr.
+// when Elton.TrustedProxies is configured (non-nil), forwarded headers are only trusted
+// when RemoteAddr matches a configured proxy CIDR/IP.
 func (c *Context) ClientIP() string {
 	if c.clientIP == "" {
-		c.clientIP = GetClientIP(c.Request)
+		if c.elton != nil && c.elton.TrustedProxies != nil {
+			c.clientIP = extractTrustedClientIP(c.Request, c.elton.TrustedProxies)
+		} else {
+			c.clientIP = GetClientIP(c.Request)
+		}
 	}
 	return c.clientIP
 }
 
 // Param returns the route param value.
-// Prefer Request.PathValue (ServeMux); fall back to Params for manual/test setups.
+// Prefer populated RouteParams (radix router); fall back to Request.PathValue for direct stdlib setups.
 func (c *Context) Param(name string) string {
-	if c.Request != nil {
-		if v := c.Request.PathValue(name); v != "" {
+	if c.Params != nil {
+		if v := c.Params.Get(name); v != "" {
 			return v
 		}
 	}
-	if c.Params != nil {
-		return c.Params.Get(name)
+	if c.Request != nil {
+		return c.Request.PathValue(name)
 	}
 	return ""
 }
@@ -340,7 +444,9 @@ func (c *Context) Query() map[string]string {
 	query := c.getCacheQuery()
 	m := make(map[string]string, len(query))
 	for key, values := range query {
-		m[key] = values[0]
+		if len(values) > 0 {
+			m[key] = values[0]
+		}
 	}
 	return m
 }
@@ -435,10 +541,22 @@ func (c *Context) WriteHeader(statusCode int) {
 	c.StatusCode = statusCode
 }
 
+// AcquireBodyBuffer resets and assigns the Context-owned buffer to BodyBuffer.
+// Callers may write response bytes directly to the returned buffer without extra allocations.
+func (c *Context) AcquireBodyBuffer() *bytes.Buffer {
+	if c.respBuf.Cap() > maxPooledBufferCap {
+		c.respBuf = bytes.Buffer{}
+	} else {
+		c.respBuf.Reset()
+	}
+	c.BodyBuffer = &c.respBuf
+	return c.BodyBuffer
+}
+
 // Write the response body
 func (c *Context) Write(buf []byte) (int, error) {
 	if c.BodyBuffer == nil {
-		c.BodyBuffer = new(bytes.Buffer)
+		c.AcquireBodyBuffer()
 	}
 	return c.BodyBuffer.Write(buf)
 }
@@ -679,7 +797,8 @@ func (c *Context) ReadFormFile(key string) ([]byte, *multipart.FileHeader, error
 // HTML sets content type and response body as html
 func (c *Context) HTML(html string) {
 	c.SetContentTypeByExt(".html")
-	c.BodyBuffer = bytes.NewBufferString(html)
+	buf := c.AcquireBodyBuffer()
+	buf.WriteString(html)
 }
 
 // DisableReuse sets the context disable reuse
@@ -703,6 +822,24 @@ func (c *Context) Pass(another *Elton) {
 	another.ServeHTTP(c.Response, c.Request)
 }
 
+// AddWrittenBytes accumulates response bytes written directly to Response.
+func (c *Context) AddWrittenBytes(n int64) {
+	if n > 0 {
+		c.writtenBytes += n
+	}
+}
+
+// WrittenBytes returns the response byte count written via BodyBuffer, Pipe, WriterTo, or custom writers.
+func (c *Context) WrittenBytes() int64 {
+	if c.writtenBytes > 0 {
+		return c.writtenBytes
+	}
+	if c.BodyBuffer != nil {
+		return int64(c.BodyBuffer.Len())
+	}
+	return 0
+}
+
 // Pipe the reader to the response
 func (c *Context) Pipe(r io.Reader) (int64, error) {
 	c.Committed = true
@@ -713,7 +850,9 @@ func (c *Context) Pipe(r io.Reader) (int64, error) {
 			_ = closer.Close()
 		}()
 	}
-	return io.Copy(c.Response, r)
+	n, err := io.Copy(c.Response, r)
+	c.AddWrittenBytes(n)
+	return n, err
 }
 
 // IsReaderBody judgets whether body is reader

@@ -23,6 +23,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"errors"
 	"net/http"
 
@@ -66,7 +67,9 @@ func getBasicAuthError(err error, statusCode int) *hes.Error {
 func NewDefaultBasicAuth(account, password string) elton.Handler {
 	return NewBasicAuth(BasicAuthConfig{
 		Validate: func(acc, pwd string, _ *elton.Context) (bool, error) {
-			if acc == account && pwd == password {
+			accOK := subtle.ConstantTimeCompare([]byte(acc), []byte(account)) == 1
+			pwdOK := subtle.ConstantTimeCompare([]byte(pwd), []byte(password)) == 1
+			if accOK && pwdOK {
 				return true, nil
 			}
 			return false, nil

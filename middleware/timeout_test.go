@@ -102,4 +102,17 @@ func TestTimeout(t *testing.T) {
 		}
 		assert.Nil(fn(c))
 	})
+
+	t.Run("already committed stream after deadline is not overwritten with 504", func(t *testing.T) {
+		assert := assert.New(t)
+		fn := NewTimeout(TimeoutConfig{Timeout: 10 * time.Millisecond})
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		c := elton.NewContext(httptest.NewRecorder(), req)
+		c.Next = func() error {
+			c.Committed = true
+			time.Sleep(25 * time.Millisecond)
+			return nil
+		}
+		assert.Nil(fn(c))
+	})
 }

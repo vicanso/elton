@@ -138,84 +138,112 @@ HTTP 的响应主要分三部分：状态码、响应头、响应体。前两部
 实际接口多以 JSON 为主，内置 `middleware.NewDefaultResponder()`（`NewResponder`）会将 `Body` 转为 JSON 的 `BodyBuffer`，核心处理逻辑如下：
 
 ```go
-// NewResponder create a responder
+// NewResponder returns a new responder middleware.
+// When Marshal is nil, it uses Go 1.27 encoding/json/v2 streaming encoder (MarshalWrite).
+// If will use application/json as default content type.
 func NewResponder(config ResponderConfig) elton.Handler {
-	skipper := config.Skipper
-	if skipper == nil {
-		skipper = elton.DefaultSkipper
-	}
-	marshal := config.Marshal
-	// 如果未定义marshal
-	if marshal == nil {
-		marshal = json.Marshal
-	}
+	skipper := getSkipper(config.Skipper)
+	customMarshal := config.Marshal
 	contentType := config.ContentType
 	if contentType == "" {
 		contentType = elton.MIMEApplicationJSON
 	}
+	hasOpts := len(config.Options) > 0
+	var joinedOpts jsonv2.Options
+	if hasOpts {
+		joinedOpts = jsonv2.JoinOptions(config.Options...)
+	}
+	streamMode := config.Stream && customMarshal == nil
 
-	return func(c *elton.Context) (err error) {
+	return func(c *elton.Context) error {
 		if skipper(c) {
 			return c.Next()
 		}
-		err = c.Next()
+		err := c.Next()
 		if err != nil {
-			return
+			return err
 		}
 		// 如果已设置了BodyBuffer，则已生成好响应数据，跳过
-		if c.BodyBuffer != nil {
-			return
+		// 如果设置为commit，则表示其响应数据已处理
+		if c.BodyBuffer != nil || c.Committed {
+			return nil
 		}
 
 		if c.StatusCode == 0 && c.Body == nil {
 			// 如果status code 与 body 都为空，则为非法响应
-			err = ErrInvalidResponse
-			return
+			return ErrInvalidResponse
 		}
-		// 如果body是reader，则跳过
+		// 如果body是reader或WriterTo流，则跳过
 		if c.IsReaderBody() {
-			return
+			return nil
+		}
+		if _, ok := c.Body.(io.WriterTo); ok {
+			return nil
 		}
 
-		hadContentType := false
 		// 判断是否已设置响应头的Content-Type
-		if c.GetHeader(elton.HeaderContentType) != "" {
-			hadContentType = true
-		}
+		respHdr := c.Header()
+		hadContentType := len(respHdr[canonHeaderContentType]) > 0 && respHdr[canonHeaderContentType][0] != ""
 
-		var body []byte
 		if c.Body != nil {
 			switch data := c.Body.(type) {
 			case string:
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, elton.MIMETextPlain)
+					respHdr[canonHeaderContentType] = []string{elton.MIMETextPlain}
 				}
-				body = []byte(data)
+				if len(data) != 0 {
+					c.AcquireBodyBuffer().WriteString(data)
+				}
 			case []byte:
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, elton.MIMEBinary)
+					respHdr[canonHeaderContentType] = []string{elton.MIMEBinary}
 				}
-				body = data
+				if len(data) != 0 {
+					c.AcquireBodyBuffer().Write(data)
+				}
 			default:
-				// 使用marshal转换（默认为转换为json）
-				buf, e := marshal(data)
-				if e != nil {
-					// hes.Wrap 对非 hes 错误默认 500 + Exception
-					return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+				if customMarshal == nil {
+					if streamMode {
+						c.Body = &jsonStreamBody{
+							data:    data,
+							opts:    joinedOpts,
+							hasOpts: hasOpts,
+						}
+					} else {
+						buf := c.AcquireBodyBuffer()
+						var e error
+						if hasOpts {
+							e = encodeJSON(buf, data, joinedOpts)
+						} else {
+							e = encodeJSON(buf, data)
+						}
+						if e != nil {
+							c.BodyBuffer = nil
+							// hes.Wrap 对非 hes 错误默认 500 + Exception
+							return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+						}
+						if buf.Len() == 0 {
+							c.BodyBuffer = nil
+						}
+					}
+				} else {
+					raw, e := customMarshal(data)
+					if e != nil {
+						return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+					}
+					if len(raw) != 0 {
+						c.AcquireBodyBuffer().Write(raw)
+					}
 				}
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, contentType)
+					respHdr[canonHeaderContentType] = []string{contentType}
 				}
-				body = buf
 			}
 		}
 
 		statusCode := c.StatusCode
 		if statusCode == 0 {
 			statusCode = http.StatusOK
-		}
-		if len(body) != 0 {
-			c.BodyBuffer = bytes.NewBuffer(body)
 		}
 		c.StatusCode = statusCode
 		return nil
@@ -240,12 +268,9 @@ func NewResponder(config ResponderConfig) elton.Handler {
 elton 框架内置的默认 Error 处理只输出 `err.Error()`，状态码多为 `StatusInternalServerError`，难以满足定制场景。建议使用中间件统一处理错误；内置的 `middleware.NewDefaultError()` / `NewError` 会识别 [hes.Error](https://github.com/vicanso/hes)（含 `fmt.Errorf("%w")` 包装），生成对应状态码与 JSON/文本响应：
 
 ```go
-// NewError create a error handler
+// NewError return a new error handler.
 func NewError(config ErrorConfig) elton.Handler {
-	skipper := config.Skipper
-	if skipper == nil {
-		skipper = elton.DefaultSkipper
-	}
+	skipper := getSkipper(config.Skipper)
 	return func(c *elton.Context) error {
 		if skipper(c) {
 			return c.Next()
@@ -255,22 +280,19 @@ func NewError(config ErrorConfig) elton.Handler {
 		if err == nil {
 			return nil
 		}
-		he, ok := hes.As(err)
-		if !ok {
-			// 非hes的error包装为500出错异常
-			he = hes.Wrap(err, hes.WithCategory(ErrErrorCategory))
-		}
+		he := wrapAsHesError(err, ErrErrorCategory)
+		// 自定义 hes.Error 未设置 StatusCode 时兜底为 500
 		c.StatusCode = he.StatusOrInternal()
 		if config.ResponseType == "json" ||
 			strings.Contains(c.GetRequestHeader("Accept"), "application/json") {
 			// 序列化失败时降级为 text 输出
 			if buf, e := he.ToJSON(); e == nil {
-				c.BodyBuffer = bytes.NewBuffer(buf)
+				c.AcquireBodyBuffer().Write(buf)
 				c.SetHeader(elton.HeaderContentType, elton.MIMEApplicationJSON)
 				return nil
 			}
 		}
-		c.BodyBuffer = bytes.NewBufferString(he.Error())
+		c.AcquireBodyBuffer().WriteString(he.Error())
 		c.SetHeader(elton.HeaderContentType, elton.MIMETextPlain)
 
 		return nil

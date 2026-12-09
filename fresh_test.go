@@ -181,6 +181,57 @@ func TestFresh(t *testing.T) {
 	reqHeader = createRequestHeader("Sat, 01 Jan 2000 00:00:00 GMT", "", "no-cache")
 	resHeader = createResponseHeader("Sat, 01 Jan 2000 00:00:00 GMT", "\"foo\"")
 	assert.False(Fresh(reqHeader, resHeader))
+
+	// all 12 months + RFC850 fallback + invalid bounds
+	months := []string{
+		"Sat, 01 Jan 2020 00:00:00 GMT",
+		"Sat, 01 Feb 2020 00:00:00 GMT",
+		"Sun, 01 Mar 2020 00:00:00 GMT",
+		"Wed, 01 Apr 2020 00:00:00 GMT",
+		"Fri, 01 May 2020 00:00:00 GMT",
+		"Mon, 01 Jun 2020 00:00:00 GMT",
+		"Wed, 01 Jul 2020 00:00:00 GMT",
+		"Sat, 01 Aug 2020 00:00:00 GMT",
+		"Tue, 01 Sep 2020 00:00:00 GMT",
+		"Thu, 01 Oct 2020 00:00:00 GMT",
+		"Sun, 01 Nov 2020 00:00:00 GMT",
+		"Tue, 01 Dec 2020 00:00:00 GMT",
+	}
+	for _, m := range months {
+		assert.True(Fresh(createRequestHeader(m, "", ""), createResponseHeader(m, "")), m)
+	}
+	assert.True(Fresh(
+		createRequestHeader("Sunday, 06-Nov-94 08:49:37 GMT", "", "max-age=10"),
+		createResponseHeader("Sun, 06 Nov 1994 08:49:37 GMT", ""),
+	))
+	assert.False(Fresh(
+		createRequestHeader("Sat, 31 Feb 2020 25:00:00 GMT", "", ""),
+		createResponseHeader("Sat, 01 Jan 2020 00:00:00 GMT", ""),
+	))
+	assert.False(Fresh(
+		createRequestHeader("Sat, 01 Xxx 2020 00:00:00 GMT", "", ""),
+		createResponseHeader("Sat, 01 Jan 2020 00:00:00 GMT", ""),
+	))
+	assert.False(Fresh(
+		createRequestHeader("Sat, 01 Jan 2020 00:00:00 GMT", "", "public, NO-CACHE"),
+		createResponseHeader("Sat, 01 Jan 2020 00:00:00 GMT", ""),
+	))
+
+	// Nil header + non-digit RFC1123 parts
+	assert.Equal("", headerFirst(nil, canonHeaderETag))
+	malformedDates := []string{
+		"Sat, XX Jan 2020 00:00:00 GMT",
+		"Sat, 01 Jan 20X0 00:00:00 GMT",
+		"Sat, 01 Jan 2020 XX:00:00 GMT",
+		"Sat, 01 Jan 2020 00:XX:00 GMT",
+		"Sat, 01 Jan 2020 00:00:XX GMT",
+	}
+	for _, d := range malformedDates {
+		assert.False(Fresh(
+			createRequestHeader(d, "", ""),
+			createResponseHeader("Sat, 01 Jan 2020 00:00:00 GMT", ""),
+		), d)
+	}
 }
 
 func BenchmarkFresh(b *testing.B) {

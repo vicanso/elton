@@ -24,9 +24,12 @@ package middleware
 
 import (
 	"net/http"
+	"net/textproto"
 
 	"github.com/vicanso/elton/v2"
 )
+
+var canonHeaderETag = textproto.CanonicalMIMEHeaderKey(elton.HeaderETag)
 
 type (
 	// ETagConfig ETag config
@@ -54,8 +57,9 @@ func NewETag(config ETagConfig) elton.Handler {
 		bodyBuf := c.BodyBuffer
 		// 如果无内容或已设置 ETag ，则跳过
 		// 因为没有内容生不生成ETag意义不大
-		if bodyBuf == nil || bodyBuf.Len() == 0 ||
-			c.GetHeader(elton.HeaderETag) != "" {
+		respHdr := c.Header()
+		hasETag := len(respHdr[canonHeaderETag]) > 0 && respHdr[canonHeaderETag][0] != ""
+		if bodyBuf == nil || bodyBuf.Len() == 0 || hasETag {
 			return nil
 		}
 		// 如果响应状态码不为0 而且( < 200 或者 >= 300)，则跳过
@@ -67,7 +71,7 @@ func NewETag(config ETagConfig) elton.Handler {
 			return nil
 		}
 		if eTag := genETag(bodyBuf.Bytes()); eTag != "" {
-			c.SetHeader(elton.HeaderETag, eTag)
+			respHdr[canonHeaderETag] = []string{eTag}
 		}
 		return nil
 	}

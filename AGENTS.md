@@ -1,10 +1,10 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Project
 
-Elton is a Go web framework (module `github.com/vicanso/elton/v2`, requires Go 1.24+) inspired by koa/echo. Two packages: the core framework at the repo root, and `middleware/` with all built-in middleware. Documentation is primarily in Chinese; commit messages follow conventional commits in lowercase English (`feat:`, `fix:`, `refactor!:` for breaking changes).
+Elton is a Go web framework (module `github.com/vicanso/elton/v2`, requires Go 1.27+) inspired by koa/echo. Two packages: the core framework at the repo root, and `middleware/` with all built-in middleware. Documentation is primarily in Chinese; commit messages follow conventional commits in lowercase English (`feat:`, `fix:`, `refactor!:` for breaking changes).
 
 ## Commands
 
@@ -24,9 +24,9 @@ Always run tests with `-race` (CI does). Verify `gofmt -l .` is clean before fin
 
 Everything is a `Handler func(*Context) error`. At route registration, global middleware (`e.Use` at that moment) is snapshotted with route handlers into a fixed chain; each handler calls `c.Next()` (stable `boundNext` → `chainNext`, no per-request closure). Request flows inward, response outward. Errors return up the chain instead of writing responses directly. `Context.Committed` short-circuits: once true, remaining processing is skipped and the response is considered written. Call `Use` before registering routes that need those middlewares.
 
-Response contract: handlers set `c.Body` (any) and/or `c.StatusCode`; a responder middleware (e.g. `middleware.NewDefaultResponder`) converts `Body` to `c.BodyBuffer` (*bytes.Buffer), which the framework writes out in `elton.go` after the chain returns. If `Body` is an `io.Reader` it is streamed via Pipe; if it implements `io.Closer` and is *not* piped (error path, or `BodyBuffer` set), the framework closes it (`Context.closeReaderBody`).
+Response contract: handlers set `c.Body` (any) and/or `c.StatusCode`; a responder middleware (e.g. `middleware.NewDefaultResponder`) converts `Body` using Go 1.27 `encoding/json/v2` streaming (`MarshalWrite` into `c.BodyBuffer`, or `io.WriterTo` direct streaming when `ResponderConfig.Stream: true`), which the framework writes out in `elton.go` after the chain returns. If `Body` is an `io.Reader` or `io.WriterTo` it is streamed (or compressed via `Pipe`); if it implements `io.Closer` and is *not* piped (error path, or `BodyBuffer` set), the framework closes it (`Context.closeReaderBody`). Always register compression middleware (`NewDefaultCompress`) *before* `Recommended()`/`NewDefaultResponder()` because response middlewares unwind outward.
 
-Key core files: `elton.go` (Elton instance, route registration, lifecycle `ListenAndServe/Shutdown/GracefulClose`, events `OnBefore/OnDone/OnError`, Context pooling via `sync.Pool`), `context.go` (Context; generic `GetContextValue[T]`; signed cookies via keygrip), `route.go` (path normalize, param names, `edgeWriter` for single ServeMux match + custom 404/405), `fresh.go` (zero-alloc HTTP freshness check). Routing uses stdlib `http.ServeMux` (Go 1.22+ patterns: `{name}`, `{name...}`, method match); `c.Param` / `RouteParams` are filled from `Request.PathValue`. `ServeHTTP` calls `mux.ServeHTTP` once; elton routes `markHandled` so mux-internal 404/405 can be replaced without a second match.
+Key core files: `elton.go` (Elton instance, route registration including `Any`/`Group.Handle`, `WrapHandler`/`WrapHandlerFunc` stdlib adapters, `TrustedProxies`/`SetTrustedProxies`, default `ReadHeaderTimeout`, lifecycle `ListenAndServe/Shutdown/GracefulClose`, events `OnBefore/OnDone/OnError`, unified 404/405/301 global-middleware fallback pipeline via atomic `fallbacks`, Context pooling via `sync.Pool`), `router.go` (built-in zero-alloc Radix Router: O(1) static maps + backtracking dynamic radix tree supporting Go 1.22+ patterns `{name}`, `{name...}`, `{$}` + `GET`→`HEAD` fallback, 405 `Allow`, subtree trailing-slash 301 redirect), `context.go` (Context, `WrittenBytes`/`AddWrittenBytes`; generic `GetContextValue[T]`; Context-owned `respBuf`; signed cookies via keygrip), `sse.go` (`Context.SSE` / `SSEWriter` streaming), `route.go` (path normalization, `:name`/`/*` legacy compat, param name extraction), `fresh.go` (zero-alloc RFC 1123 parser & HTTP freshness check). Routing populates pooled `c.Params` directly without `http.Request.SetPathValue`. Domain terms and architectural decisions live in `CONTEXT.md` and `docs/adr/`.
 
 ### Middleware conventions
 
@@ -42,6 +42,8 @@ Key core files: `elton.go` (Elton instance, route registration, lifecycle `Liste
 ### Tests
 
 Table-driven with `testify/assert`, using `httptest`. Several tests assert exact `hes.Error` string formats (`statusCode=..., category=..., message=..., exception=true`), so error-construction changes usually require test updates.
+
+CI runs the matrix Go `stable`/1.27 (lint via golangci-lint-action only on `stable`), so tests and stdlib usage require Go 1.27+. Trailing-slash catch-all redirects in the built-in Radix Router return `301 Moved Permanently` consistently across all Go versions.
 
 ## Breaking changes policy
 

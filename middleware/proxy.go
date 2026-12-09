@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/vicanso/elton/v2"
 	"github.com/vicanso/hes"
@@ -53,7 +54,7 @@ var (
 		StatusCode: http.StatusBadRequest,
 		Category:   ErrProxyCategory,
 	}
-	ErrProxyNoTargetFunction = errors.New("require target or targer picker")
+	ErrProxyNoTargetFunction = errors.New("require target or target picker")
 )
 
 type (
@@ -61,7 +62,7 @@ type (
 	ProxyDone func(*elton.Context)
 	// ProxyTargetPicker target picker function
 	ProxyTargetPicker func(c *elton.Context) (*url.URL, ProxyDone, error)
-	// Config proxy config
+	// ProxyConfig proxy config
 	ProxyConfig struct {
 		// Done proxy done callback
 		Done         ProxyDone
@@ -71,6 +72,10 @@ type (
 		Transport    http.RoundTripper
 		TargetPicker ProxyTargetPicker
 		Skipper      elton.Skipper
+		// Stream streams upstream response directly to c.Response (ideal for SSE, downloads, chunked streams)
+		Stream bool
+		// FlushInterval specifies flush interval when streaming responses (negative flushes immediately)
+		FlushInterval time.Duration
 	}
 
 	rewriteRegexp struct {
@@ -154,22 +159,68 @@ func generateRewrites(arr []string) (rewrites []*rewriteRegexp, err error) {
 	return
 }
 
+type proxyStreamWriter struct {
+	http.ResponseWriter
+	ctx         *elton.Context
+	wroteHeader bool
+}
+
+func (w *proxyStreamWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *proxyStreamWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.ctx.StatusCode = code
+		w.ctx.Committed = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *proxyStreamWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if w.ctx.StatusCode == 0 {
+			w.ctx.StatusCode = http.StatusOK
+		}
+		w.ctx.Committed = true
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.ctx.AddWrittenBytes(int64(n))
+	return n, err
+}
+
 // newReverseProxy 创建reverse proxy，出错信息通过context传递，
 // 保证并发请求间不会串写
-func newReverseProxy(target *url.URL, config *ProxyConfig, bufPool httputil.BufferPool) *httputil.ReverseProxy {
-	p := httputil.NewSingleHostReverseProxy(target)
-	if config.Transport != nil {
-		p.Transport = config.Transport
-	}
-	p.BufferPool = bufPool
-	p.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, e error) {
-		he := hes.Wrap(e,
-			hes.WithStatus(http.StatusBadGateway),
-			hes.WithCategory(ErrProxyCategory),
-			hes.WithException())
-		if c, ok := rw.(*elton.Context); ok {
-			c.Set(proxyErrorKey, he)
-		}
+func newReverseProxy(target *url.URL, rewrites []*rewriteRegexp, config *ProxyConfig, bufPool httputil.BufferPool) *httputil.ReverseProxy {
+	hostOverride := config.Host
+	p := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			if len(rewrites) != 0 {
+				urlRewrite(rewrites, pr.Out)
+			}
+			pr.SetURL(target)
+			pr.SetXForwarded()
+			if hostOverride != "" {
+				pr.Out.Host = hostOverride
+			}
+		},
+		Transport:     config.Transport,
+		FlushInterval: config.FlushInterval,
+		BufferPool:    bufPool,
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, e error) {
+			he := hes.Wrap(e,
+				hes.WithStatus(http.StatusBadGateway),
+				hes.WithCategory(ErrProxyCategory),
+				hes.WithException())
+			switch v := rw.(type) {
+			case *elton.Context:
+				v.Set(proxyErrorKey, he)
+			case *proxyStreamWriter:
+				v.ctx.Set(proxyErrorKey, he)
+			}
+		},
 	}
 	return p
 }
@@ -191,7 +242,7 @@ func NewProxy(config ProxyConfig) elton.Handler {
 	// 静态target的reverse proxy可安全并发复用
 	var sharedProxy *httputil.ReverseProxy
 	if config.Target != nil {
-		sharedProxy = newReverseProxy(config.Target, &config, bufPool)
+		sharedProxy = newReverseProxy(config.Target, rewrites, &config, bufPool)
 	}
 	return func(c *elton.Context) error {
 		if skipper(c) {
@@ -215,28 +266,20 @@ func NewProxy(config ProxyConfig) elton.Handler {
 				return ErrProxyTargetIsNil
 			}
 			target = t
-			p = newReverseProxy(target, &config, bufPool)
+			p = newReverseProxy(target, rewrites, &config, bufPool)
 		}
 		c.Set(ProxyTargetKey, target.String())
-		req := c.Request
-		var originalPath, originalHost string
-		if len(rewrites) != 0 {
-			originalPath = req.URL.Path
-			urlRewrite(rewrites, req)
+		if config.Stream {
+			sw := &proxyStreamWriter{
+				ResponseWriter: c.Response,
+				ctx:            c,
+			}
+			p.ServeHTTP(sw, c.Request)
+		} else {
+			p.ServeHTTP(c, c.Request)
 		}
-		if config.Host != "" {
-			originalHost = req.Host
-			req.Host = config.Host
-		}
-		p.ServeHTTP(c, req)
 		if value, exists := c.Get(proxyErrorKey); exists {
 			return value.(error)
-		}
-		if originalPath != "" {
-			req.URL.Path = originalPath
-		}
-		if originalHost != "" {
-			req.Host = originalHost
 		}
 		return c.Next()
 	}

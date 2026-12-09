@@ -24,6 +24,9 @@ package middleware
 
 import (
 	"bytes"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -48,4 +51,24 @@ func TestResponseSizeLimiter(t *testing.T) {
 	c.BodyBuffer = bytes.NewBufferString("Hello World!")
 	err = fn(c)
 	assert.Equal(ErrResponseTooLarge, err)
+
+	// Panic on MaxSize <= 0
+	assert.Panics(func() {
+		NewResponseSizeLimiter(ResponseSizeLimiterConfig{MaxSize: 0})
+	})
+
+	// Skipper + downstream error propagation
+	skipFn := NewResponseSizeLimiter(ResponseSizeLimiterConfig{
+		MaxSize: 1,
+		Skipper: func(_ *elton.Context) bool { return true },
+	})
+	cSkip := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cSkip.BodyBuffer = bytes.NewBufferString("long")
+	cSkip.Next = func() error { return nil }
+	assert.Nil(skipFn(cSkip))
+
+	downErr := errors.New("downstream err")
+	cErr := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cErr.Next = func() error { return downErr }
+	assert.Equal(downErr, fn(cErr))
 }

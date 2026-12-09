@@ -25,6 +25,7 @@ package middleware
 import (
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strings"
 
 	"github.com/vicanso/elton/v2"
@@ -34,15 +35,36 @@ import (
 const (
 	// ErrRecoverCategory recover error category
 	ErrRecoverCategory = "elton-recover"
+	// RecoverStackKey context key storing captured panic stack trace ([]byte)
+	RecoverStackKey = "_recoverStack"
 )
 
-// NewRecover return a recover middleware, it can recover from panic,
-// and then emit an `elton-recover` error.
-// Suggest to graceful close the elton instance for recover error.
+type (
+	// OnPanic panic callback invoked before writing the 500 error response
+	OnPanic func(c *elton.Context, err error, stack []byte)
+	// RecoverConfig recover middleware config
+	RecoverConfig struct {
+		Skipper      elton.Skipper
+		OnPanic      OnPanic
+		DisableStack bool
+	}
+)
+
+// NewRecover returns a recover middleware with default settings.
 func NewRecover() elton.Handler {
+	return NewRecoverWithConfig(RecoverConfig{})
+}
+
+// NewRecoverWithConfig returns a recover middleware that recovers from panics,
+// records StatusCode 500 and written bytes, captures stack traces for hooks (never sent to clients),
+// and emits an `elton-recover` error.
+func NewRecoverWithConfig(config RecoverConfig) elton.Handler {
+	skipper := config.Skipper
 	return func(c *elton.Context) error {
+		if skipper != nil && skipper(c) {
+			return c.Next()
+		}
 		defer func() {
-			// 可针对实际需求调整，如对于每个recover增加邮件通知等
 			if r := recover(); r != nil {
 				err, ok := r.(error)
 				if !ok {
@@ -52,21 +74,31 @@ func NewRecover() elton.Handler {
 				he := hes.Wrap(err,
 					hes.WithCategory(ErrRecoverCategory),
 					hes.WithStatus(http.StatusInternalServerError))
-				err = he
-				c.Elton().EmitError(c, err)
-				// 出错时清除部分响应头
-				for _, key := range []string{
-					elton.HeaderETag,
-					elton.HeaderLastModified,
-					elton.HeaderContentEncoding,
-					elton.HeaderContentLength,
-				} {
-					c.SetHeader(key, "")
+				var stack []byte
+				if !config.DisableStack {
+					stack = debug.Stack()
 				}
+				c.Set(RecoverStackKey, stack)
+				if config.OnPanic != nil {
+					config.OnPanic(c, he, stack)
+				}
+				if e := c.Elton(); e != nil {
+					e.EmitError(c, he)
+				}
+				if c.Committed {
+					return
+				}
+				c.StatusCode = he.StatusCode
+				// 出错时清除部分响应头
+				h := c.Header()
+				h.Del(elton.HeaderETag)
+				h.Del(elton.HeaderLastModified)
+				h.Del(elton.HeaderContentEncoding)
+				h.Del(elton.HeaderContentLength)
 				// 直接对Response写入数据，则将 Committed设置为 true
 				c.Committed = true
 				resp := c.Response
-				buf := []byte(err.Error())
+				buf := []byte(he.Error())
 				if strings.Contains(c.GetRequestHeader("Accept"), "application/json") {
 					// 序列化失败时保持 text 输出
 					if b, e := he.ToJSON(); e == nil {
@@ -75,9 +107,12 @@ func NewRecover() elton.Handler {
 					}
 				}
 				resp.WriteHeader(he.StatusCode)
-				_, err = resp.Write(buf)
-				if err != nil {
-					c.Elton().EmitError(c, err)
+				n, writeErr := resp.Write(buf)
+				c.AddWrittenBytes(int64(n))
+				if writeErr != nil {
+					if e := c.Elton(); e != nil {
+						e.EmitError(c, writeErr)
+					}
 				}
 			}
 		}()

@@ -181,3 +181,66 @@ func BenchmarkHTTPHeaderUnmarshal(b *testing.B) {
 		_ = json.Unmarshal(buf, &header)
 	}
 }
+
+func TestHTTPHeadersExtendedEdges(t *testing.T) {
+	assert := assert.New(t)
+
+	// >64-byte header name triggers strings.ToLower fallback cleanly
+	longName := "X-Very-Long-Custom-Header-Name-Exceeding-Sixty-Four-Bytes-In-Total-Length"
+	_, ok := shortHeaderIndexes.Load().getIndex(longName)
+	assert.False(ok)
+	assert.Empty(shortHeaderIndexes.Load().getCanonicalName(int(MaxShortHeader)))
+
+	// HTTPHeader.Header() edge cases: empty & missing colon
+	name, vals := HTTPHeader(nil).Header()
+	assert.Empty(name)
+	assert.Nil(vals)
+	name, vals = HTTPHeader([]byte{NoneMatchHeader, 'a', 'b'}).Header()
+	assert.Empty(name)
+	assert.Nil(vals)
+	assert.Nil(toValues(nil))
+	assert.Equal(0, encodedValuesLen(nil))
+
+	// >16 headers (exceeds stackItems [16]), >8 ignored headers (ignoreSet map), multi-value headers
+	hdr := make(http.Header)
+	for i := 0; i < 20; i++ {
+		hdr.Add("X-Custom-"+string(rune('A'+i)), "v1")
+	}
+	hdr.Add("Vary", "Accept-Encoding")
+	hdr.Add("Vary", "Accept-Language")
+	hdr.Add("Cache-Control", "max-age=60")
+	hdr.Add("X-Ignored-0", "skip")
+
+	hs := NewHTTPHeaders(hdr,
+		"x-ignored-0", "x-ignored-1", "x-ignored-2", "x-ignored-3",
+		"x-ignored-4", "x-ignored-5", "x-ignored-6", "x-ignored-7",
+		"x-ignored-8",
+	)
+	assert.NotEmpty(hs)
+
+	// mergeTo with multi-value & duplicate keys & empty HTTPHeaders
+	dst := make(http.Header)
+	HTTPHeaders(nil).mergeTo(dst)
+	assert.Empty(dst)
+
+	dst.Add("Vary", "Origin")
+	hs.mergeTo(dst)
+	assert.Equal([]string{"Origin", "Accept-Encoding", "Accept-Language"}, dst["Vary"])
+	assert.Equal([]string{"max-age=60"}, dst["Cache-Control"])
+
+	// All ignored -> returns nil
+	onlyIgnored := http.Header{"Date": []string{"Mon"}}
+	assert.Nil(NewHTTPHeaders(onlyIgnored, "date"))
+
+	// SetShortHeaders panic when >= MaxShortHeader, and restore DefaultShortHeaders
+	defer SetShortHeaders(DefaultShortHeaders)
+	assert.Panics(func() {
+		tooMany := make([]string, int(MaxShortHeader))
+		SetShortHeaders(tooMany)
+	})
+	SetShortHeaders([]string{"X-Short-Custom"})
+	idx, ok := shortHeaderIndexes.Load().getIndex("x-short-custom")
+	assert.True(ok)
+	assert.Equal(uint8(1), idx)
+	assert.Equal("X-Short-Custom", shortHeaderIndexes.Load().getCanonicalName(1))
+}

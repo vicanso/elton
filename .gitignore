@@ -1,6 +1,7 @@
 vendor
 tmp
 *.out
+*.test
 examples/*/go.sum
 _book
 .vscode.DS_Store

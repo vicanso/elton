@@ -23,7 +23,7 @@
 package middleware
 
 import (
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"regexp"
@@ -129,7 +129,7 @@ func NewTracker(config TrackerConfig) elton.Handler {
 		var form map[string]any
 		if len(c.RequestBody) != 0 {
 			form = make(map[string]any)
-			_ = json.Unmarshal(c.RequestBody, &form)
+			_ = jsonv2.Unmarshal(c.RequestBody, &form)
 			for k := range form {
 				if mask.MatchString(k) {
 					form[k] = "***"

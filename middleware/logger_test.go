@@ -167,4 +167,43 @@ func TestLogger(t *testing.T) {
 		assert.Nil(err)
 	})
 
+	t.Run("human readable sizes edge formatting", func(t *testing.T) {
+		assert.Equal("512B", getHumanReadableSize(512))
+		assert.Equal("1KB", getHumanReadableSize(1024))
+		assert.Equal("1.05KB", getHumanReadableSize(1075))
+		assert.Equal("1.5KB", getHumanReadableSize(1536))
+		assert.Equal("1.05MB", getHumanReadableSize(1024*1024+512*100))
+	})
+
+	t.Run("WrittenBytes, stream placeholder, and empty body size formatting", func(t *testing.T) {
+		e := elton.NewWithoutServer()
+		var got string
+		e.Use(NewLogger(LoggerConfig{
+			Format: "{size} {size-human}",
+			OnLog: func(str string, _ *elton.Context) {
+				got = str
+			},
+		}))
+		e.GET("/sse", func(c *elton.Context) error {
+			sse, err := c.SSE()
+			assert.Nil(err)
+			return sse.SendData("abc")
+		})
+		e.GET("/stream", func(c *elton.Context) error {
+			c.Body = strings.NewReader("unwritten-stream")
+			return nil
+		})
+		e.GET("/empty", func(_ *elton.Context) error {
+			return nil
+		})
+
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/sse", nil))
+		assert.Equal("11 11B", got)
+
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/stream", nil))
+		assert.Equal("- -", got)
+
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/empty", nil))
+		assert.Equal("0 0B", got)
+	})
 }

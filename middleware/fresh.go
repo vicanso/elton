@@ -24,8 +24,14 @@ package middleware
 
 import (
 	"net/http"
+	"net/textproto"
 
 	"github.com/vicanso/elton/v2"
+)
+
+var (
+	canonFreshIfModifiedSince = textproto.CanonicalMIMEHeaderKey(elton.HeaderIfModifiedSince)
+	canonFreshIfNoneMatch     = textproto.CanonicalMIMEHeaderKey(elton.HeaderIfNoneMatch)
 )
 
 type (
@@ -72,8 +78,13 @@ func NewFresh(config FreshConfig) elton.Handler {
 			return nil
 		}
 
+		reqHdr := c.Request.Header
+		if reqHdr == nil || (len(reqHdr[canonFreshIfModifiedSince]) == 0 && len(reqHdr[canonFreshIfNoneMatch]) == 0) {
+			return nil
+		}
+
 		// 304的处理
-		if elton.Fresh(c.Request.Header, c.Header()) {
+		if elton.Fresh(reqHdr, c.Header()) {
 			c.NotModified()
 		}
 		return nil

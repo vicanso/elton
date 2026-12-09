@@ -138,7 +138,7 @@ func (traceInfos TraceInfos) ServerTiming(prefix string) string {
 	}
 
 	// 转换为 http server timing
-	s := new(strings.Builder)
+	var s strings.Builder
 	// 预估：prefix+index+固定片段+name+逗号
 	s.Grow((len(prefix) + 24) * size)
 	var idxBuf [20]byte
@@ -147,7 +147,7 @@ func (traceInfos TraceInfos) ServerTiming(prefix string) string {
 		s.WriteString(prefix)
 		s.Write(strconv.AppendInt(idxBuf[:0], int64(i), 10))
 		s.Write(ServerTimingDur)
-		writeMs(s, int(v))
+		writeMs(&s, int(v))
 		s.Write(ServerTimingDesc)
 		s.WriteString(traceInfo.Name)
 		s.Write(ServerTimingEnd)

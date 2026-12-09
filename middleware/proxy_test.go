@@ -289,6 +289,90 @@ func TestProxy(t *testing.T) {
 		assert.Equal(tt.result, c.BodyBuffer)
 	}
 
+	t.Run("Stream mode, FlushInterval, error propagation, X-Forwarded headers, and req untouched", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", elton.MIMETextEventStream)
+			w.Header().Set("X-Up-Path", r.URL.Path)
+			w.Header().Set("X-Up-Host", r.Host)
+			w.Header().Set("X-Fwd-Proto", r.Header.Get("X-Forwarded-Proto"))
+			w.Header().Set("X-Fwd-Host", r.Header.Get("X-Forwarded-Host"))
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("chunk1-"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte("chunk2"))
+		}))
+		defer upstream.Close()
+		upURL, err := url.Parse(upstream.URL)
+		assert.Nil(err)
+
+		e := elton.NewWithoutServer()
+		var outerStatus int
+		var outerBytes int64
+		e.Use(func(c *elton.Context) error {
+			err := c.Next()
+			outerStatus = c.StatusCode
+			outerBytes = c.WrittenBytes()
+			return err
+		})
+		e.Use(NewError(ErrorConfig{ResponseType: "json"}))
+		e.GET("/api/{rest...}", NewProxy(ProxyConfig{
+			Target:        upURL,
+			Stream:        true,
+			FlushInterval: -1,
+			Rewrites:      []string{"/api/*:/v2/$1"},
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "http://client.example/api/events", nil)
+		origPath := req.URL.Path
+		origHost := req.Host
+		resp := httptest.NewRecorder()
+		e.ServeHTTP(resp, req)
+
+		assert.Equal(http.StatusAccepted, resp.Code)
+		assert.Equal(http.StatusAccepted, outerStatus)
+		assert.Equal("chunk1-chunk2", resp.Body.String())
+		assert.Equal(int64(len("chunk1-chunk2")), outerBytes)
+		assert.Equal("/v2/events", resp.Header().Get("X-Up-Path"))
+		assert.Equal(upURL.Host, resp.Header().Get("X-Up-Host"))
+		assert.Equal("http", resp.Header().Get("X-Fwd-Proto"))
+		assert.Equal("client.example", resp.Header().Get("X-Fwd-Host"))
+		// ReverseProxy.Rewrite must never mutate inbound c.Request fields
+		assert.Equal(origPath, req.URL.Path)
+		assert.Equal(origHost, req.Host)
+
+		// Upstream error in Stream mode leaves Committed == false and returns 502 via onion error chain
+		deadURL, _ := url.Parse("http://127.0.0.1:1")
+		streamFail := NewProxy(ProxyConfig{
+			Target:   deadURL,
+			Stream:   true,
+			Rewrites: []string{"/api/*:/v2/$1"},
+		})
+		reqFail := httptest.NewRequest(http.MethodGet, "http://client.example/api/fail", nil)
+		cFail := elton.NewContext(httptest.NewRecorder(), reqFail)
+		cFail.Next = func() error { return nil }
+		proxyErr := streamFail(cFail)
+		assert.NotNil(proxyErr)
+		assert.False(cFail.Committed)
+		he, ok := hes.As(proxyErr)
+		assert.True(ok)
+		assert.Equal(http.StatusBadGateway, he.StatusCode)
+		assert.Equal("/api/fail", reqFail.URL.Path)
+
+		// proxyStreamWriter Unwrap and default 200 StatusCode on direct Write
+		rec := httptest.NewRecorder()
+		cSW := elton.NewContext(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		sw := &proxyStreamWriter{ResponseWriter: rec, ctx: cSW}
+		assert.Equal(rec, sw.Unwrap())
+		n, wErr := sw.Write([]byte("abc"))
+		assert.Nil(wErr)
+		assert.Equal(3, n)
+		assert.Equal(http.StatusOK, cSW.StatusCode)
+		assert.True(cSW.Committed)
+		assert.Equal(int64(3), cSW.WrittenBytes())
+	})
+
 }
 
 func BenchmarkProxy(b *testing.B) {

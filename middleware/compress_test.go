@@ -27,7 +27,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sync/atomic"
 	"testing"
 
@@ -301,4 +303,191 @@ func TestCompressMiddleware(t *testing.T) {
 		}
 	}
 	assert.Equal(int32(1), compressCount)
+}
+
+type failCompressCompressor struct{}
+
+func (f *failCompressCompressor) Accept(c *elton.Context, _ int) (bool, string) {
+	return AcceptEncoding(c, "failc")
+}
+
+func (f *failCompressCompressor) Compress(_ []byte, _ ...int) (*bytes.Buffer, error) {
+	return nil, errors.New("compress failed")
+}
+
+func (f *failCompressCompressor) Pipe(_ *elton.Context) error {
+	return errors.New("pipe failed")
+}
+
+type customTokenCompressor struct{}
+
+func (ct *customTokenCompressor) Accept(_ *elton.Context, _ int) (bool, string) {
+	return true, "x-custom"
+}
+
+func (ct *customTokenCompressor) Compress(_ []byte, _ ...int) (*bytes.Buffer, error) {
+	return bytes.NewBufferString("custom"), nil
+}
+
+func (ct *customTokenCompressor) Pipe(_ *elton.Context) error {
+	return nil
+}
+
+func TestCompressQualityNegotiationAndErrors(t *testing.T) {
+	assert := assert.New(t)
+
+	// RFC 9110 q-value unit tests
+	qCases := []struct {
+		header   string
+		encoding string
+		wantQ    float64
+		wantOK   bool
+	}{
+		{"gzip;q=0", "gzip", 0, false},
+		{"gzip;q=0.5, br;q=0.8", "br", 0.8, true},
+		{"gzip;q=1.000", "gzip", 1.0, true},
+		{"*;q=0.5, gzip;q=0", "gzip", 0, false},
+		{"*;q=0.6", "zstd", 0.6, true},
+		{"gzip;q=bad", "gzip", 0, false},
+		{"gzip;foo=bar;q=0.25", "gzip", 0.25, true},
+		{"gzip;q=1.5", "gzip", 0, false},
+		{"gzip;q=1.0001", "gzip", 0, false},
+		{"gzip;q=0.12a", "gzip", 0, false},
+		{"gzip;q=2", "gzip", 0, false},
+		{"gzip;q=", "gzip", 0, false},
+		{"gzip;q=0.1234", "gzip", 0, false},
+		{" , ;q=0.5, br", "br", 1.0, true},
+		{"gzip", "", 0, false},
+	}
+	for _, tc := range qCases {
+		q, ok := parseAcceptEncodingQuality(tc.header, tc.encoding)
+		assert.Equal(tc.wantOK, ok, tc.header)
+		if tc.wantOK {
+			assert.InDelta(tc.wantQ, q, 1e-9, tc.header)
+		}
+	}
+
+	// Empty Compressors panics
+	assert.Panics(func() {
+		NewCompress(CompressConfig{})
+	})
+
+	// Multi-compressor chooses higher q (br q=0.9 beats zstd q=0.3 even if zstd is listed first)
+	data := []byte(randomString(4096))
+	multiFn := NewCompress(NewCompressConfig(
+		&ZstdCompressor{MinLength: 16},
+		&BrCompressor{MinLength: 16},
+		&GzipCompressor{MinLength: 16},
+	))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set(elton.HeaderAcceptEncoding, "zstd;q=0.3, br;q=0.9, gzip;q=0.5")
+	c := elton.NewContext(httptest.NewRecorder(), req)
+	c.SetHeader(elton.HeaderContentType, "application/json")
+	c.BodyBuffer = bytes.NewBuffer(data)
+	c.Next = func() error { return nil }
+	assert.Nil(multiFn(c))
+	assert.Equal(elton.Br, c.GetHeader(elton.HeaderContentEncoding))
+
+	// When no compressor matches in multi-compressor mode, body remains uncompressed
+	reqNone := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqNone.Header.Set(elton.HeaderAcceptEncoding, "deflate")
+	cNone := elton.NewContext(httptest.NewRecorder(), reqNone)
+	cNone.SetHeader(elton.HeaderContentType, "application/json")
+	cNone.BodyBuffer = bytes.NewBuffer(data)
+	cNone.Next = func() error { return nil }
+	assert.Nil(multiFn(cNone))
+	assert.Empty(cNone.GetHeader(elton.HeaderContentEncoding))
+
+	// Custom Checker & OnBeforeCompress error & Compress error emitting
+	e := elton.NewWithoutServer()
+	var emitted error
+	e.OnError(func(_ *elton.Context, err error) {
+		emitted = err
+	})
+	e.Use(NewCompress(CompressConfig{
+		Checker:     regexp.MustCompile(`application/custom`),
+		Compressors: []Compressor{&failCompressCompressor{}},
+	}))
+	e.GET("/non-match", func(c *elton.Context) error {
+		c.SetHeader(elton.HeaderContentType, "text/plain")
+		c.BodyBuffer = bytes.NewBuffer(data)
+		return nil
+	})
+	e.GET("/fail-comp", func(c *elton.Context) error {
+		c.SetHeader(elton.HeaderContentType, "application/custom")
+		c.BodyBuffer = bytes.NewBuffer(data)
+		return nil
+	})
+	e.GET("/fail-pipe", func(c *elton.Context) error {
+		c.SetHeader(elton.HeaderContentType, "application/custom")
+		c.Body = bytes.NewReader(data)
+		return nil
+	})
+
+	resp := httptest.NewRecorder()
+	reqSkip := httptest.NewRequest(http.MethodGet, "/non-match", nil)
+	reqSkip.Header.Set(elton.HeaderAcceptEncoding, "failc")
+	e.ServeHTTP(resp, reqSkip)
+	assert.Equal(http.StatusOK, resp.Code)
+	assert.Empty(resp.Header().Get(elton.HeaderContentEncoding))
+
+	resp = httptest.NewRecorder()
+	reqFC := httptest.NewRequest(http.MethodGet, "/fail-comp", nil)
+	reqFC.Header.Set(elton.HeaderAcceptEncoding, "failc")
+	e.ServeHTTP(resp, reqFC)
+	assert.EqualError(emitted, "compress failed")
+
+	resp = httptest.NewRecorder()
+	reqFP := httptest.NewRequest(http.MethodGet, "/fail-pipe", nil)
+	reqFP.Header.Set(elton.HeaderAcceptEncoding, "failc")
+	e.ServeHTTP(resp, reqFP)
+	assert.Equal(http.StatusInternalServerError, resp.Code)
+
+	// OnBeforeCompress error propagation & customTokenCompressor fallback q=1.0
+	fnBeforeErr := NewCompress(CompressConfig{
+		Compressors: []Compressor{&GzipCompressor{MinLength: 1}, &customTokenCompressor{}},
+		OnBeforeCompress: func(_ *elton.Context) error {
+			return errors.New("before boom")
+		},
+	})
+	cBE := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cBE.SetHeader(elton.HeaderContentType, "text/plain")
+	cBE.BodyBuffer = bytes.NewBufferString("hello")
+	cBE.Next = func() error { return nil }
+	assert.EqualError(fnBeforeErr(cBE), "before boom")
+
+	fnCustomMulti := NewCompress(NewCompressConfig(&GzipCompressor{MinLength: 10000}, &customTokenCompressor{}))
+	cCM := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cCM.SetHeader(elton.HeaderContentType, "text/plain")
+	cCM.BodyBuffer = bytes.NewBufferString("hello")
+	cCM.Next = func() error { return nil }
+	assert.Nil(fnCustomMulti(cCM))
+	assert.Equal("x-custom", cCM.GetHeader(elton.HeaderContentEncoding))
+
+	// Streaming Pipe compression populates Context.WrittenBytes accurately
+	ePipe := elton.NewWithoutServer()
+	var pipeBytes int64
+	ePipe.Use(func(c *elton.Context) error {
+		err := c.Next()
+		pipeBytes = c.WrittenBytes()
+		return err
+	})
+	ePipe.Use(NewDefaultCompress())
+	ePipe.GET("/pipe", func(c *elton.Context) error {
+		c.SetHeader(elton.HeaderContentType, "application/json")
+		c.Body = bytes.NewReader(data)
+		return nil
+	})
+	reqPipe := httptest.NewRequest(http.MethodGet, "/pipe", nil)
+	reqPipe.Header.Set(elton.HeaderAcceptEncoding, elton.Gzip)
+	respPipe := httptest.NewRecorder()
+	ePipe.ServeHTTP(respPipe, reqPipe)
+	assert.Equal(elton.Gzip, respPipe.Header().Get(elton.HeaderContentEncoding))
+	assert.Equal(int64(respPipe.Body.Len()), pipeBytes)
+	assert.Greater(pipeBytes, int64(0))
+
+	// countingResponseWriter.Unwrap
+	origRec := httptest.NewRecorder()
+	cw := &countingResponseWriter{ResponseWriter: origRec, ctx: elton.NewContext(origRec, nil)}
+	assert.Equal(origRec, cw.Unwrap())
 }

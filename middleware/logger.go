@@ -23,12 +23,13 @@
 package middleware
 
 import (
-	"fmt"
+	"io"
 	"net/http"
+	"net/textproto"
 	"os"
 	"regexp"
 	"strconv"
-	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -101,41 +102,89 @@ type (
 	}
 )
 
+var (
+	loggerTagReg = regexp.MustCompile(`\{[\S]+?\}`)
+
+	canonLogReferer   = textproto.CanonicalMIMEHeaderKey("Referer")
+	canonLogUserAgent = textproto.CanonicalMIMEHeaderKey("User-Agent")
+)
+
+type cachedTimeSec struct {
+	sec    int64
+	iso    string
+	utcISO string
+	rfc    string
+}
+
+var cachedLogTimeSec atomic.Pointer[cachedTimeSec]
+
+func getCachedTimeSec(now time.Time) *cachedTimeSec {
+	sec := now.Unix()
+	if cur := cachedLogTimeSec.Load(); cur != nil && cur.sec == sec {
+		return cur
+	}
+	next := &cachedTimeSec{
+		sec:    sec,
+		iso:    now.Format(time.RFC3339),
+		utcISO: now.UTC().Format("2006-01-02T15:04:05Z"),
+		rfc:    now.Format(time.RFC1123Z),
+	}
+	cachedLogTimeSec.Store(next)
+	return next
+}
+
 // byteSliceToString converts a []byte to string without a heap allocation.
 func byteSliceToString(b []byte) string {
 	return unsafe.String(unsafe.SliceData(b), len(b))
 }
-func cutLog(str string) string {
-	l := len(str)
-	if l == 0 {
-		return str
+
+// appendScaledHundredths formats (size * 100 / unit) rounded half-up with up to 2 trimmed decimals.
+func appendScaledHundredths(dst []byte, size, unit int64) []byte {
+	hundredths := (size*100 + unit/2) / unit
+	whole := hundredths / 100
+	frac := hundredths % 100
+	dst = strconv.AppendInt(dst, whole, 10)
+	if frac == 0 {
+		return dst
 	}
-	ch := str[l-1]
-	if ch == '0' || ch == '.' {
-		return cutLog(str[0 : l-1])
+	dst = append(dst, '.')
+	if frac < 10 {
+		dst = append(dst, '0', byte('0'+frac))
+		return dst
 	}
-	return str
+	dst = append(dst, byte('0'+frac/10))
+	if rem := frac % 10; rem != 0 {
+		dst = append(dst, byte('0'+rem))
+	}
+	return dst
+}
+
+func appendHumanReadableSize64(dst []byte, size int64) []byte {
+	if size < kbytes {
+		dst = strconv.AppendInt(dst, size, 10)
+		return append(dst, 'B')
+	}
+	if size < mbytes {
+		dst = appendScaledHundredths(dst, size, kbytes)
+		return append(dst, 'K', 'B')
+	}
+	dst = appendScaledHundredths(dst, size, mbytes)
+	return append(dst, 'M', 'B')
+}
+
+func appendHumanReadableSize(dst []byte, size int) []byte {
+	return appendHumanReadableSize64(dst, int64(size))
 }
 
 // getHumanReadableSize get the size for human
 func getHumanReadableSize(size int) string {
-	if size < kbytes {
-		return fmt.Sprintf("%dB", size)
-	}
-	fSize := float64(size)
-	if size < mbytes {
-		s := cutLog(fmt.Sprintf("%.2f", (fSize / kbytes)))
-		return s + "KB"
-	}
-	s := cutLog(fmt.Sprintf("%.2f", (fSize / mbytes)))
-	return s + "MB"
+	var buf [32]byte
+	return string(appendHumanReadableSize(buf[:0], size))
 }
 
 // getTimeConsuming 获取使用耗时(ms)
 func getTimeConsuming(startedAt time.Time) int {
-	v := startedAt.UnixNano()
-	now := time.Now().UnixNano()
-	return int((now - v) / 1000000)
+	return int(time.Since(startedAt) / time.Millisecond)
 }
 
 // parseLoggerTags 将日志格式字符串解析为tag列表。
@@ -152,7 +201,7 @@ func getTimeConsuming(startedAt time.Time) int {
 //     when-utc-iso-ms size size-human status latency latency-ms cookie
 //     payload-size payload-size-human
 func parseLoggerTags(desc []byte) []*LoggerTag {
-	reg := regexp.MustCompile(`\{[\S]+?\}`)
+	reg := loggerTagReg
 
 	index := 0
 	arr := make([]*LoggerTag, 0)
@@ -214,115 +263,120 @@ func parseLoggerTags(desc []byte) []*LoggerTag {
 	return arr
 }
 
-// getLoggerTagValue 获取logger tag对应的值
-func getLoggerTagValue(c *elton.Context, tag *LoggerTag, startedAt time.Time) string {
+// appendLoggerTagValue appends the formatted tag value into dst without per-tag heap strings.
+func appendLoggerTagValue(dst []byte, c *elton.Context, tag *LoggerTag, startedAt time.Time, defaultFill string) []byte {
+	var str string
 	switch tag.category {
 	case host:
-		return c.Request.Host
+		str = c.Request.Host
 	case method:
-		return c.Request.Method
+		str = c.Request.Method
 	case path:
-		p := c.Request.URL.Path
-		if p == "" {
-			p = "/"
+		str = c.Request.URL.Path
+		if str == "" {
+			str = "/"
 		}
-		return p
 	case proto:
-		return c.Request.Proto
+		str = c.Request.Proto
 	case query:
-		return c.Request.URL.RawQuery
+		str = c.Request.URL.RawQuery
 	case remote:
-		return c.Request.RemoteAddr
+		str = c.Request.RemoteAddr
 	case realIP:
-		return c.RealIP()
+		str = c.RealIP()
 	case clientIP:
-		return c.ClientIP()
+		str = c.ClientIP()
 	case scheme:
 		if c.Request.TLS != nil {
-			return httpsProto
+			str = httpsProto
+		} else {
+			str = httpProto
 		}
-		return httpProto
 	case uri:
-		return c.Request.RequestURI
+		str = c.Request.RequestURI
 	case cookie:
-		cookie, err := c.Cookie(tag.data)
-		if err != nil {
-			return ""
+		if ck, err := c.Cookie(tag.data); err == nil {
+			str = ck.Value
 		}
-		return cookie.Value
 	case requestHeader:
-		return c.Request.Header.Get(tag.data)
+		str = c.Request.Header.Get(tag.data)
 	case responseHeader:
-		return c.GetHeader(tag.data)
+		str = c.GetHeader(tag.data)
 	case ctx:
-		return elton.GetContextValue[string](c, tag.data)
+		str = elton.GetContextValue[string](c, tag.data)
 	case referer:
-		return c.Request.Referer()
+		if c.Request.Header != nil {
+			if vals := c.Request.Header[canonLogReferer]; len(vals) > 0 {
+				str = vals[0]
+			}
+		}
 	case userAgent:
-		return c.Request.UserAgent()
+		if c.Request.Header != nil {
+			if vals := c.Request.Header[canonLogUserAgent]; len(vals) > 0 {
+				str = vals[0]
+			}
+		}
 	case when:
-		return time.Now().Format(time.RFC1123Z)
+		return append(dst, getCachedTimeSec(time.Now()).rfc...)
 	case whenISO:
-		return time.Now().Format(time.RFC3339)
+		return append(dst, getCachedTimeSec(time.Now()).iso...)
 	case whenUTCISO:
-		return time.Now().UTC().Format("2006-01-02T15:04:05Z")
+		return append(dst, getCachedTimeSec(time.Now()).utcISO...)
 	case whenISOMs:
-		return time.Now().Format("2006-01-02T15:04:05.999Z07:00")
+		return time.Now().AppendFormat(dst, "2006-01-02T15:04:05.999Z07:00")
 	case whenUTCISOMs:
-		return time.Now().UTC().Format("2006-01-02T15:04:05.999Z")
+		return time.Now().UTC().AppendFormat(dst, "2006-01-02T15:04:05.999Z")
 	case whenUnix:
-		return strconv.FormatInt(time.Now().Unix(), 10)
+		return strconv.AppendInt(dst, time.Now().Unix(), 10)
 	case status:
 		statusCode := c.StatusCode
 		if statusCode == 0 {
 			statusCode = http.StatusOK
 		}
-		return strconv.Itoa(statusCode)
+		return strconv.AppendInt(dst, int64(statusCode), 10)
 	case payloadSize:
-		return strconv.Itoa(len(c.RequestBody))
+		return strconv.AppendInt(dst, int64(len(c.RequestBody)), 10)
 	case payloadSizeHuman:
-		return getHumanReadableSize(len(c.RequestBody))
+		return appendHumanReadableSize(dst, len(c.RequestBody))
 	case size:
-		if c.IsReaderBody() {
-			return "-"
+		wb := c.WrittenBytes()
+		if wb > 0 {
+			return strconv.AppendInt(dst, wb, 10)
 		}
-		bodyBuf := c.BodyBuffer
-		if bodyBuf == nil {
-			return "0"
+		if _, isWT := c.Body.(io.WriterTo); isWT || c.IsReaderBody() {
+			return append(dst, '-')
 		}
-		return strconv.Itoa(bodyBuf.Len())
+		return append(dst, '0')
 	case sizeHuman:
-		if c.IsReaderBody() {
-			return "-"
+		wb := c.WrittenBytes()
+		if wb > 0 {
+			return appendHumanReadableSize64(dst, wb)
 		}
-		bodyBuf := c.BodyBuffer
-		if bodyBuf == nil {
-			return "0B"
+		if _, isWT := c.Body.(io.WriterTo); isWT || c.IsReaderBody() {
+			return append(dst, '-')
 		}
-		return getHumanReadableSize(bodyBuf.Len())
+		return append(dst, "0B"...)
 	case latency:
-		return time.Since(startedAt).String()
+		str = time.Since(startedAt).String()
 	case latencyMs:
-		ms := getTimeConsuming(startedAt)
-		return strconv.Itoa(ms)
+		return strconv.AppendInt(dst, int64(getTimeConsuming(startedAt)), 10)
 	default:
-		return tag.data
+		str = tag.data
 	}
+	if str == "" {
+		str = defaultFill
+	}
+	return append(dst, str...)
 }
 
 // formatLog 格式化访问日志信息
 func formatLog(c *elton.Context, tags []*LoggerTag, startedAt time.Time, defaultFill string) string {
-	sb := strings.Builder{}
-	// 预估每个tag的值为16字节
-	sb.Grow(len(tags) * 16)
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
 	for _, tag := range tags {
-		v := getLoggerTagValue(c, tag, startedAt)
-		if v == "" {
-			v = defaultFill
-		}
-		sb.WriteString(v)
+		buf = appendLoggerTagValue(buf, c, tag, startedAt, defaultFill)
 	}
-	return sb.String()
+	return string(buf)
 }
 
 // NewLogger returns a new logger middleware, it can log the field of query string, header, cookie and context.

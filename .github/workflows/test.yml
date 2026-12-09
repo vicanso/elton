@@ -16,8 +16,7 @@ jobs:
         go:
         # stable 始终为最新的 Go 稳定版
         - 'stable'
-        - '1.25'
-        - '1.24'
+        - '1.27'
     steps:
 
     - name: Check out code into the Go module directory

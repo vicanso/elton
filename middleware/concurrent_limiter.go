@@ -42,7 +42,7 @@ var (
 	// ErrTooManyRequests too many request
 	ErrTooManyRequests = &hes.Error{
 		StatusCode: http.StatusTooManyRequests,
-		Message:    "too many Requests",
+		Message:    "too many requests",
 		Category:   ErrConcurrentLimiterCategory,
 	}
 	// ErrNotAllowEmpty not allow empty
@@ -102,11 +102,10 @@ type (
 		Body   bool
 		IP     bool
 	}
-	// GlobalConcurrentLimiterConfig
+	// GlobalConcurrentLimiterConfig global concurrent limiter config
 	GlobalConcurrentLimiterConfig struct {
 		Skipper elton.Skipper
-		// Max 在途请求数达到Max时拒绝请求，
-		// 即实际允许的最大并发为 Max - 1
+		// Max maximum allowed concurrent in-flight requests; must be > 0
 		Max uint32
 	}
 )
@@ -160,7 +159,7 @@ func NewConcurrentLimiter(config ConcurrentLimiterConfig) elton.Handler {
 		if skipper(c) {
 			return c.Next()
 		}
-		sb := new(strings.Builder)
+		var sb strings.Builder
 		// 先申请假定每个value的长度
 		sb.Grow(8 * keyLength)
 		// 获取 lock 的key
@@ -216,8 +215,11 @@ func NewConcurrentLimiter(config ConcurrentLimiterConfig) elton.Handler {
 }
 
 // NewGlobalConcurrentLimiter returns a new global concurrent limiter,
-// it use for global processing request limit.
+// it panics if Max == 0 and allows up to Max concurrent in-flight requests.
 func NewGlobalConcurrentLimiter(config GlobalConcurrentLimiterConfig) elton.Handler {
+	if config.Max == 0 {
+		panic(errors.New("global concurrent limiter max must be greater than 0"))
+	}
 	count := atomic.Uint32{}
 	skipper := getSkipper(config.Skipper)
 	return func(c *elton.Context) error {
@@ -227,7 +229,7 @@ func NewGlobalConcurrentLimiter(config GlobalConcurrentLimiterConfig) elton.Hand
 		value := count.Add(1)
 		// add ^uint32(0) means decrease 1
 		defer count.Add(^uint32(0))
-		if value >= config.Max {
+		if value > config.Max {
 			return ErrTooManyRequests
 		}
 		return c.Next()

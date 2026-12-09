@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"sync/atomic"
 )
@@ -47,7 +48,6 @@ const MaxShortHeader = uint8(128)
 // NoneMatchHeader 表示名称不在短头字典中的标记字节
 const NoneMatchHeader = math.MaxUint8
 
-const valueSep = "\n"
 const headerValueSep = ":"
 
 // headersJoinSep headers拼接的分隔符
@@ -112,8 +112,10 @@ func init() {
 }
 
 type headerIndexes struct {
-	// http头的值
+	// 小写头名称
 	values []string
+	// 规范化的 HTTP 头名称（供 http.Header map 直接写入）
+	canonical []string
 	// 名称与索引对照
 	indexes map[string]uint8
 	// 最大值
@@ -128,8 +130,35 @@ func (h *headerIndexes) getName(index int) string {
 	return h.values[index]
 }
 
-// 根据值获取其对应的index
+// 获取规范化的 http 头名称
+func (h *headerIndexes) getCanonicalName(index int) string {
+	if index >= h.max {
+		return ""
+	}
+	return h.canonical[index]
+}
+
+// 根据值获取其对应的index（栈缓冲小写化避免分配）
 func (h *headerIndexes) getIndex(name string) (uint8, bool) {
+	if len(name) <= 64 {
+		var buf [64]byte
+		hasUpper := false
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				buf[i] = c + ('a' - 'A')
+				hasUpper = true
+			} else {
+				buf[i] = c
+			}
+		}
+		if !hasUpper {
+			index, ok := h.indexes[name]
+			return index, ok
+		}
+		index, ok := h.indexes[string(buf[:len(name)])]
+		return index, ok
+	}
 	index, ok := h.indexes[strings.ToLower(name)]
 	return index, ok
 }
@@ -140,18 +169,21 @@ func SetShortHeaders(names []string) {
 		panic(fmt.Sprintf("the count of short header should be less than %d", int(MaxShortHeader)))
 	}
 	arr := make([]string, len(names)+1)
-	indexes := make(map[string]uint8)
+	canon := make([]string, len(names)+1)
+	indexes := make(map[string]uint8, len(names))
 	for i, name := range names {
 		// 不使用0，0用于分隔使用
 		index := i + 1
 		value := strings.ToLower(strings.TrimSpace(name))
 		arr[index] = value
+		canon[index] = textproto.CanonicalMIMEHeaderKey(value)
 		indexes[value] = uint8(index)
 	}
 	shortHeaderIndexes.Store(&headerIndexes{
-		values:  arr,
-		indexes: indexes,
-		max:     len(arr),
+		values:    arr,
+		canonical: canon,
+		indexes:   indexes,
+		max:       len(arr),
 	})
 }
 
@@ -166,10 +198,21 @@ func toValues(data []byte) []string {
 	if len(data) == 0 {
 		return nil
 	}
-	arr := bytes.Split(data, []byte(valueSep))
-	result := make([]string, len(arr))
-	for index, item := range arr {
-		result[index] = string(item)
+	first := bytes.IndexByte(data, '\n')
+	if first < 0 {
+		return []string{string(data)}
+	}
+	count := 1 + bytes.Count(data[first+1:], []byte{'\n'}) + 1
+	result := make([]string, 0, count)
+	rest := data
+	for {
+		i := bytes.IndexByte(rest, '\n')
+		if i < 0 {
+			result = append(result, string(rest))
+			break
+		}
+		result = append(result, string(rest[:i]))
+		rest = rest[i+1:]
 	}
 	return result
 }
@@ -194,56 +237,230 @@ func (h HTTPHeader) Header() (string, []string) {
 	return name, toValues(data[index+1:])
 }
 
+func encodedValuesLen(values []string) int {
+	if len(values) == 0 {
+		return 0
+	}
+	n := len(values) - 1
+	for _, v := range values {
+		n += len(v)
+	}
+	return n
+}
+
+func writeEncodedHeader(dst []byte, name string, values []string, shortIdx uint8, isShort bool) int {
+	pos := 0
+	if isShort {
+		dst[pos] = shortIdx
+		pos++
+	} else {
+		dst[pos] = NoneMatchHeader
+		pos++
+		pos += copy(dst[pos:], name)
+		dst[pos] = ':'
+		pos++
+	}
+	for i, v := range values {
+		if i > 0 {
+			dst[pos] = '\n'
+			pos++
+		}
+		pos += copy(dst[pos:], v)
+	}
+	return pos
+}
+
 // NewHTTPHeader new a http header
 func NewHTTPHeader(name string, values []string) HTTPHeader {
-	buffer := bytes.Buffer{}
-	buffer.Grow(64)
-	index, ok := shortHeaderIndexes.Load().getIndex(name)
-	value := strings.Join(values, valueSep)
-	if ok {
-		buffer.WriteByte(index)
-		buffer.WriteString(value)
-		return buffer.Bytes()
+	idxTbl := shortHeaderIndexes.Load()
+	index, ok := idxTbl.getIndex(name)
+	valLen := encodedValuesLen(values)
+	total := 1 + valLen
+	if !ok {
+		total += len(name) + 1
 	}
-	buffer.WriteByte(NoneMatchHeader)
-	buffer.WriteString(name)
-	buffer.WriteString(headerValueSep)
-	buffer.WriteString(value)
-	return buffer.Bytes()
+	buf := make(HTTPHeader, total)
+	writeEncodedHeader(buf, name, values, index, ok)
+	return buf
+}
+
+type headerEncodeItem struct {
+	name     string
+	values   []string
+	shortIdx uint8
+	isShort  bool
+}
+
+func shouldIgnoreHeader(name string, ignoreA, ignoreB []string, ignoreSet map[string]bool) bool {
+	if ignoreSet != nil {
+		return ignoreSet[strings.ToLower(name)]
+	}
+	for _, ig := range ignoreA {
+		if strings.EqualFold(name, ig) {
+			return true
+		}
+	}
+	for _, ig := range ignoreB {
+		if strings.EqualFold(name, ig) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewHTTPHeaders new a http headers
 func NewHTTPHeaders(header http.Header, ignoreHeaders ...string) HTTPHeaders {
+	return newHTTPHeadersWithExtraIgnore(header, ignoreHeaders, nil)
+}
+
+func newHTTPHeadersWithExtraIgnore(header http.Header, ignoreA, ignoreB []string) HTTPHeaders {
 	size := len(header)
 	if size == 0 {
 		return nil
 	}
-	arr := make([][]byte, 0, size)
-	// 按小写精确匹配，避免子串误伤（如自定义的Encoding头）
-	ignore := make(map[string]bool, len(ignoreHeaders))
-	for _, name := range ignoreHeaders {
-		ignore[strings.ToLower(name)] = true
+	var ignoreSet map[string]bool
+	if len(ignoreA)+len(ignoreB) > 8 {
+		ignoreSet = make(map[string]bool, len(ignoreA)+len(ignoreB))
+		for _, name := range ignoreA {
+			ignoreSet[strings.ToLower(name)] = true
+		}
+		for _, name := range ignoreB {
+			ignoreSet[strings.ToLower(name)] = true
+		}
 	}
+
+	var stackItems [16]headerEncodeItem
+	items := stackItems[:0]
+	if size > len(stackItems) {
+		items = make([]headerEncodeItem, 0, size)
+	}
+
+	idxTbl := shortHeaderIndexes.Load()
+	totalLen := 0
 	for name, values := range header {
-		if ignore[strings.ToLower(name)] {
+		if shouldIgnoreHeader(name, ignoreA, ignoreB, ignoreSet) {
 			continue
 		}
-		arr = append(arr, NewHTTPHeader(name, values))
+		shortIdx, isShort := idxTbl.getIndex(name)
+		if len(items) > 0 {
+			totalLen++ // zero separator
+		}
+		totalLen += 1 + encodedValuesLen(values)
+		if !isShort {
+			totalLen += len(name) + 1
+		}
+		items = append(items, headerEncodeItem{
+			name:     name,
+			values:   values,
+			shortIdx: shortIdx,
+			isShort:  isShort,
+		})
 	}
-	return bytes.Join(arr, headersJoinSep)
+	if len(items) == 0 {
+		return nil
+	}
+	buf := make(HTTPHeaders, totalLen)
+	pos := 0
+	for i, item := range items {
+		if i > 0 {
+			buf[pos] = 0
+			pos++
+		}
+		pos += writeEncodedHeader(buf[pos:], item.name, item.values, item.shortIdx, item.isShort)
+	}
+	return buf
 }
 
 // Header convert to http.Header
 func (hs HTTPHeaders) Header() http.Header {
-	h := make(http.Header)
-	for _, item := range bytes.Split(hs, headersJoinSep) {
-		name, values := HTTPHeader(item).Header()
-		if name == "" {
-			continue
+	if len(hs) == 0 {
+		return make(http.Header)
+	}
+	estCount := 1 + bytes.Count(hs, headersJoinSep)
+	h := make(http.Header, estCount)
+	valsSlab := make([]string, estCount)
+	slabIdx := 0
+	hs.decodeEach(func(canonName string, valData []byte) {
+		if bytes.IndexByte(valData, '\n') < 0 {
+			v := string(valData)
+			if existing := h[canonName]; existing != nil {
+				h[canonName] = append(existing, v)
+				return
+			}
+			if slabIdx < len(valsSlab) {
+				valsSlab[slabIdx] = v
+				h[canonName] = valsSlab[slabIdx : slabIdx+1 : slabIdx+1]
+				slabIdx++
+				return
+			}
+			h[canonName] = []string{v}
+			return
 		}
-		for _, value := range values {
-			h.Add(name, value)
+		vals := toValues(valData)
+		if existing := h[canonName]; existing != nil {
+			h[canonName] = append(existing, vals...)
+		} else {
+			h[canonName] = vals
+		}
+	})
+	return h
+}
+
+// mergeTo decodes hs directly into dst without allocating an intermediate http.Header map.
+func (hs HTTPHeaders) mergeTo(dst http.Header) {
+	if len(hs) == 0 {
+		return
+	}
+	hs.decodeEach(func(canonName string, valData []byte) {
+		if bytes.IndexByte(valData, '\n') < 0 {
+			dst[canonName] = append(dst[canonName], string(valData))
+			return
+		}
+		rest := valData
+		for {
+			i := bytes.IndexByte(rest, '\n')
+			if i < 0 {
+				dst[canonName] = append(dst[canonName], string(rest))
+				break
+			}
+			dst[canonName] = append(dst[canonName], string(rest[:i]))
+			rest = rest[i+1:]
+		}
+	})
+}
+
+func (hs HTTPHeaders) decodeEach(fn func(canonName string, valData []byte)) {
+	idxTbl := shortHeaderIndexes.Load()
+	rest := []byte(hs)
+	for {
+		var item []byte
+		sepIdx := bytes.IndexByte(rest, 0)
+		if sepIdx < 0 {
+			item = rest
+		} else {
+			item = rest[:sepIdx]
+			rest = rest[sepIdx+1:]
+		}
+
+		if len(item) > 0 {
+			headerType := item[0]
+			data := item[1:]
+			var canonName string
+			var valData []byte
+			if headerType < MaxShortHeader {
+				canonName = idxTbl.getCanonicalName(int(headerType))
+				valData = data
+			} else if colon := bytes.IndexByte(data, ':'); colon >= 0 {
+				canonName = textproto.CanonicalMIMEHeaderKey(string(data[:colon]))
+				valData = data[colon+1:]
+			}
+			if canonName != "" && len(valData) > 0 {
+				fn(canonName, valData)
+			}
+		}
+
+		if sepIdx < 0 {
+			break
 		}
 	}
-	return h
 }

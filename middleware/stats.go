@@ -94,24 +94,23 @@ func NewStats(config StatsConfig) elton.Handler {
 			uri = req.RequestURI
 		}
 		info := &StatsInfo{
-			CID:             c.ID,
-			Method:          req.Method,
-			Route:           c.Route,
-			URI:             uri,
-			Connecting:      uint32(connecting),
-			IP:              c.RealIP(),
-			RequestBodySize: len(c.RequestBody),
+			CID:        c.ID,
+			Method:     req.Method,
+			Route:      c.Route,
+			URI:        uri,
+			Connecting: uint32(connecting),
+			IP:         c.RealIP(),
 		}
 
 		err := c.Next()
 
 		info.Latency = time.Since(startedAt)
+		info.RequestBodySize = len(c.RequestBody)
 		status := c.StatusCode
 		if err != nil {
 			status = http.StatusInternalServerError
-			he := &hes.Error{}
-			if errors.As(err, &he) {
-				status = he.StatusCode
+			if he, ok := hes.As(err); ok {
+				status = he.StatusOrInternal()
 			}
 		}
 		if status == 0 {
@@ -119,11 +118,7 @@ func NewStats(config StatsConfig) elton.Handler {
 		}
 		info.Status = status
 		info.Type = status / 100
-		size := 0
-		if c.BodyBuffer != nil {
-			size = c.BodyBuffer.Len()
-		}
-		info.Size = size
+		info.Size = int(c.WrittenBytes())
 
 		config.OnStats(info, c)
 		return err

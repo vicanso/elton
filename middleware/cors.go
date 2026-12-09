@@ -23,7 +23,9 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +44,16 @@ const (
 	headerAccessControlMaxAge           = "Access-Control-Max-Age"
 	headerAccessControlAllowCredentials = "Access-Control-Allow-Credentials"
 	headerVary                          = "Vary"
+)
+
+var (
+	canonCORSAllowOrigin      = textproto.CanonicalMIMEHeaderKey(headerAccessControlAllowOrigin)
+	canonCORSAllowMethods     = textproto.CanonicalMIMEHeaderKey(headerAccessControlAllowMethods)
+	canonCORSAllowHeaders     = textproto.CanonicalMIMEHeaderKey(headerAccessControlAllowHeaders)
+	canonCORSExposeHeaders    = textproto.CanonicalMIMEHeaderKey(headerAccessControlExposeHeaders)
+	canonCORSMaxAge           = textproto.CanonicalMIMEHeaderKey(headerAccessControlMaxAge)
+	canonCORSAllowCredentials = textproto.CanonicalMIMEHeaderKey(headerAccessControlAllowCredentials)
+	canonCORSVary             = textproto.CanonicalMIMEHeaderKey(headerVary)
 )
 
 // CORSConfig CORS middleware config
@@ -111,6 +123,9 @@ func NewCORS(config CORSConfig) elton.Handler {
 		}
 		originSet[o] = struct{}{}
 	}
+	if allowAll && config.AllowCredentials && config.AllowOriginFunc == nil {
+		panic(errors.New("cors: AllowOrigins '*' cannot be used with AllowCredentials; use AllowOriginFunc or explicit origins"))
+	}
 
 	matchOrigin := func(origin string) (string, bool) {
 		if origin == "" {
@@ -123,10 +138,6 @@ func NewCORS(config CORSConfig) elton.Handler {
 			return "", false
 		}
 		if allowAll {
-			// credentials 时不能回写 *，需回显具体 origin
-			if config.AllowCredentials {
-				return origin, true
-			}
 			return "*", true
 		}
 		if _, ok := originSet[origin]; ok {
@@ -147,29 +158,34 @@ func NewCORS(config CORSConfig) elton.Handler {
 		}
 
 		// 实际请求 / 预检均设置允许的 origin
-		c.SetHeader(headerAccessControlAllowOrigin, allowOrigin)
+		hdr := c.Header()
+		hdr[canonCORSAllowOrigin] = []string{allowOrigin}
 		if allowOrigin != "*" {
-			c.AddHeader(headerVary, headerOrigin)
+			hdr[canonCORSVary] = append(hdr[canonCORSVary], headerOrigin)
 		}
 		if config.AllowCredentials {
-			c.SetHeader(headerAccessControlAllowCredentials, "true")
+			hdr[canonCORSAllowCredentials] = []string{"true"}
 		}
 		if exposeHeadersHeader != "" {
-			c.SetHeader(headerAccessControlExposeHeaders, exposeHeadersHeader)
+			hdr[canonCORSExposeHeaders] = []string{exposeHeadersHeader}
 		}
 
 		// preflight
 		if c.Request.Method == http.MethodOptions &&
 			c.GetRequestHeader(headerAccessControlRequestMethod) != "" {
-			c.SetHeader(headerAccessControlAllowMethods, methodsHeader)
+			hdr[canonCORSVary] = append(hdr[canonCORSVary], headerAccessControlRequestMethod)
+			hdr[canonCORSAllowMethods] = []string{methodsHeader}
 			reqHeaders := c.GetRequestHeader(headerAccessControlRequestHeaders)
+			if reqHeaders != "" {
+				hdr[canonCORSVary] = append(hdr[canonCORSVary], headerAccessControlRequestHeaders)
+			}
 			if allowHeadersHeader != "" {
-				c.SetHeader(headerAccessControlAllowHeaders, allowHeadersHeader)
+				hdr[canonCORSAllowHeaders] = []string{allowHeadersHeader}
 			} else if reqHeaders != "" {
-				c.SetHeader(headerAccessControlAllowHeaders, reqHeaders)
+				hdr[canonCORSAllowHeaders] = []string{reqHeaders}
 			}
 			if maxAgeHeader != "" {
-				c.SetHeader(headerAccessControlMaxAge, maxAgeHeader)
+				hdr[canonCORSMaxAge] = []string{maxAgeHeader}
 			}
 			c.NoContent()
 			return nil

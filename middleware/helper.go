@@ -23,10 +23,12 @@
 package middleware
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
+	jsonv2 "encoding/json/v2"
+	"io"
 	"strconv"
-	"strings"
 
 	"github.com/vicanso/elton/v2"
 	"github.com/vicanso/hes"
@@ -57,16 +59,38 @@ func genETag(buf []byte) string {
 	if size == 0 {
 		return `"0-2jmj7l5rSw0yVb_vlWAYkK_YBwk="`
 	}
-	h := sha1.New()
-	_, _ = h.Write(buf)
-	hash := base64.URLEncoding.EncodeToString(h.Sum(nil))
-	// "hexSize-hash" without fmt
-	var b strings.Builder
-	b.Grow(2 + 16 + 1 + len(hash) + 1)
-	b.WriteByte('"')
-	b.WriteString(strconv.FormatInt(int64(size), 16))
-	b.WriteByte('-')
-	b.WriteString(hash)
-	b.WriteByte('"')
-	return b.String()
+	sum := sha1.Sum(buf)
+	var out [64]byte
+	out[0] = '"'
+	n := len(strconv.AppendInt(out[:1], int64(size), 16))
+	out[n] = '-'
+	n++
+	base64.URLEncoding.Encode(out[n:], sum[:])
+	n += base64.URLEncoding.EncodedLen(len(sum))
+	out[n] = '"'
+	n++
+	return string(out[:n])
+}
+
+// encodeJSON streams v as compact JSON into buf using Go 1.27 encoding/json/v2.
+func encodeJSON(buf *bytes.Buffer, v any, opts ...jsonv2.Options) error {
+	return jsonv2.MarshalWrite(buf, v, opts...)
+}
+
+// pipeBodyToWriter streams c.Body (io.Reader or io.WriterTo) to w and closes it if it implements io.Closer.
+func pipeBodyToWriter(c *elton.Context, w io.Writer) error {
+	if closer, ok := c.Body.(io.Closer); ok {
+		defer func() {
+			_ = closer.Close()
+		}()
+	}
+	if r, ok := c.Body.(io.Reader); ok {
+		_, err := io.Copy(w, r)
+		return err
+	}
+	if wt, ok := c.Body.(io.WriterTo); ok {
+		_, err := wt.WriteTo(w)
+		return err
+	}
+	return nil
 }

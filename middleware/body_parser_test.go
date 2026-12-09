@@ -572,3 +572,133 @@ func BenchmarkBodyParserBufferPool(b *testing.B) {
 		}
 	}
 }
+
+func TestBodyParserBrZstdAndMethods(t *testing.T) {
+	assert := assert.New(t)
+
+	t.Run("brotli and zstd decoders with decompression limit", func(t *testing.T) {
+		payload := []byte(`{"msg":"` + strings.Repeat("compressible-data-", 40) + `"}`)
+
+		brBuf, err := BrotliCompress(payload, 4)
+		assert.Nil(err)
+		zstdBuf, err := ZstdCompress(payload, 3)
+		assert.Nil(err)
+
+		bp := NewBodyParser(BodyParserConfig{
+			Limit: 1024,
+			Decoders: []BodyDecoder{
+				NewBrDecoder(),
+				NewZstdDecoder(),
+				NewJSONDecoder(),
+			},
+			ContentTypeValidate: DefaultJSONAndFormContentTypeValidate,
+		})
+
+		// Valid brotli
+		reqBr := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(brBuf.Bytes()))
+		reqBr.Header.Set(elton.HeaderContentType, "application/json")
+		reqBr.Header.Set(elton.HeaderContentEncoding, elton.Br)
+		cBr := elton.NewContext(httptest.NewRecorder(), reqBr)
+		cBr.Next = func() error { return nil }
+		assert.Nil(bp(cBr))
+		assert.Equal(payload, cBr.RequestBody)
+
+		// Valid zstd
+		reqZstd := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(zstdBuf.Bytes()))
+		reqZstd.Header.Set(elton.HeaderContentType, "application/json")
+		reqZstd.Header.Set(elton.HeaderContentEncoding, elton.Zstd)
+		cZstd := elton.NewContext(httptest.NewRecorder(), reqZstd)
+		cZstd.Next = func() error { return nil }
+		assert.Nil(bp(cZstd))
+		assert.Equal(payload, cZstd.RequestBody)
+
+		// Direct Decode / DecodeLimit with Limit == -1 (no limit) & Limit exceeded (zip-bomb protection)
+		brDec := NewBrDecoder()
+		zstdDec := NewZstdDecoder()
+
+		reqNoLimit := httptest.NewRequest(http.MethodPost, "/", nil)
+		cNoLimit := elton.NewContext(httptest.NewRecorder(), reqNoLimit)
+		decoded, err := brDec.Decode(cNoLimit, brBuf.Bytes())
+		assert.Nil(err)
+		assert.Equal(payload, decoded)
+		decoded, err = zstdDec.Decode(cNoLimit, zstdBuf.Bytes())
+		assert.Nil(err)
+		assert.Equal(payload, decoded)
+
+		// Zip bomb > Limit (413)
+		bpTiny := NewBodyParser(BodyParserConfig{
+			Limit: 64,
+			Decoders: []BodyDecoder{
+				NewGzipDecoder(),
+				brDec,
+				zstdDec,
+			},
+		})
+		for _, enc := range []struct {
+			name string
+			data []byte
+		}{
+			{elton.Gzip, func() []byte { b, _ := GzipCompress(payload, 6); return b.Bytes() }()},
+			{elton.Br, brBuf.Bytes()},
+			{elton.Zstd, zstdBuf.Bytes()},
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(enc.data))
+			req.Header.Set(elton.HeaderContentType, "application/json")
+			req.Header.Set(elton.HeaderContentEncoding, enc.name)
+			c := elton.NewContext(httptest.NewRecorder(), req)
+			c.Next = func() error { return nil }
+			err := bpTiny(c)
+			assert.NotNil(err, enc.name)
+			assert.Contains(err.Error(), "decompressed body is too large", enc.name)
+		}
+
+		// Corrupted br / zstd payloads
+		cCorrupt := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
+		_, err = brDec.(limitedBodyDecoder).DecodeLimit(cCorrupt, []byte{0xff, 0xff, 0xff}, 100)
+		assert.NotNil(err)
+		_, err = zstdDec.Decode(cCorrupt, []byte("not-zstd"))
+		assert.NotNil(err)
+		_, err = zstdDec.(limitedBodyDecoder).DecodeLimit(cCorrupt, []byte("not-zstd"), 100)
+		assert.NotNil(err)
+	})
+
+	t.Run("custom Methods and form validator and releaseMaxBytesReader", func(t *testing.T) {
+		bp := NewBodyParser(BodyParserConfig{
+			Methods:             []string{"delete"},
+			ContentTypeValidate: DefaultJSONAndFormContentTypeValidate,
+			Decoders:            []BodyDecoder{NewFormURLEncodedDecoder()},
+		})
+		// POST skipped because Methods only allows DELETE
+		reqPost := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("a=1"))
+		reqPost.Header.Set(elton.HeaderContentType, "application/x-www-form-urlencoded")
+		cPost := elton.NewContext(httptest.NewRecorder(), reqPost)
+		cPost.Next = func() error { return nil }
+		assert.Nil(bp(cPost))
+		assert.Nil(cPost.RequestBody)
+
+		// DELETE parsed as form
+		reqDel := httptest.NewRequest(http.MethodDelete, "/", strings.NewReader("a=1"))
+		reqDel.Header.Set(elton.HeaderContentType, "application/x-www-form-urlencoded")
+		cDel := elton.NewContext(httptest.NewRecorder(), reqDel)
+		cDel.Next = func() error { return nil }
+		assert.Nil(bp(cDel))
+		assert.Equal(`{"a":"1"}`, string(cDel.RequestBody))
+
+		// Edge helpers: reqHeaderFirst(nil, ...), releaseMaxBytesReader(nil), zero-len Read
+		assert.Equal("", reqHeaderFirst(nil, canonBPContentType))
+		releaseMaxBytesReader(nil)
+		mr := MaxBytesReader(io.NopCloser(strings.NewReader("abc")), 2)
+		n, err := mr.Read(nil)
+		assert.Equal(0, n)
+		assert.Nil(err)
+		buf := make([]byte, 8)
+		n, err = mr.Read(buf)
+		assert.Equal(2, n)
+		assert.NotNil(err)
+		// Sticky error on subsequent Read
+		n, err = mr.Read(buf)
+		assert.Equal(0, n)
+		assert.NotNil(err)
+		assert.Nil(mr.Close())
+	})
+}

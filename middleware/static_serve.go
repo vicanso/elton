@@ -25,7 +25,6 @@ package middleware
 import (
 	"bytes"
 	"embed"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -80,7 +79,9 @@ type (
 		BeforeResponse func(string, []byte) ([]byte, error)
 		// 目录默认文件
 		IndexFile string
-		Skipper   elton.Skipper
+		// 当请求文件不存在时回退提供的默认文件（如 SPA History 模式下的 "index.html"）
+		FallbackFile string
+		Skipper      elton.Skipper
 	}
 	// FS file system
 	FS struct {
@@ -138,8 +139,12 @@ func (fs *FS) NewReader(file string) (io.ReadCloser, error) {
 }
 
 func (fs *EmbedFS) Exists(file string) bool {
-	_, err := fs.fs.Open(file)
-	return err == nil
+	f, err := fs.fs.Open(file)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
 }
 
 func (fs *EmbedFS) Stat(file string) os.FileInfo {
@@ -177,6 +182,142 @@ func toSeconds(d time.Duration) string {
 	return strconv.Itoa(int(d.Seconds()))
 }
 
+func hasDotPathSegment(p string) bool {
+	rest := p
+	sep := string(filepath.Separator)
+	for rest != "" {
+		seg, after, found := strings.Cut(rest, sep)
+		if seg != "" && seg[0] == '.' {
+			return true
+		}
+		if !found {
+			break
+		}
+		rest = after
+	}
+	return false
+}
+
+// parseByteRange parses a single RFC 9110 byte range ("bytes=start-end", "bytes=start-", "bytes=-suffix").
+// Multi-ranges (with ',') return ignore=true so callers serve the full 200 representation.
+func parseByteRange(rangeHeader string, totalSize int64) (start, end int64, ok, unsatisfiable, ignore bool) {
+	spec, found := strings.CutPrefix(strings.TrimSpace(rangeHeader), "bytes=")
+	if !found || spec == "" || strings.ContainsRune(spec, ',') {
+		return 0, 0, false, false, true
+	}
+	startStr, endStr, hasDash := strings.Cut(strings.TrimSpace(spec), "-")
+	if !hasDash {
+		return 0, 0, false, false, true
+	}
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr == "" && endStr == "" {
+		return 0, 0, false, false, true
+	}
+	if totalSize <= 0 {
+		return 0, 0, false, true, false
+	}
+	// Suffix range: -N
+	if startStr == "" {
+		suffixLen, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffixLen < 0 {
+			return 0, 0, false, false, true
+		}
+		if suffixLen == 0 {
+			return 0, 0, false, true, false
+		}
+		if suffixLen > totalSize {
+			suffixLen = totalSize
+		}
+		return totalSize - suffixLen, totalSize - 1, true, false, false
+	}
+	s, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || s < 0 {
+		return 0, 0, false, false, true
+	}
+	// Open-ended range: N-
+	if endStr == "" {
+		if s >= totalSize {
+			return 0, 0, false, true, false
+		}
+		return s, totalSize - 1, true, false, false
+	}
+	e, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || e < 0 || s > e {
+		return 0, 0, false, false, true
+	}
+	if s >= totalSize {
+		return 0, 0, false, true, false
+	}
+	if e >= totalSize {
+		e = totalSize - 1
+	}
+	return s, e, true, false, false
+}
+
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func formatContentRange(start, end, total int64) string {
+	var buf [64]byte
+	p := append(buf[:0], "bytes "...)
+	p = strconv.AppendInt(p, start, 10)
+	p = append(p, '-')
+	p = strconv.AppendInt(p, end, 10)
+	p = append(p, '/')
+	p = strconv.AppendInt(p, total, 10)
+	return string(p)
+}
+
+func formatWeakFileETag(size, modUnix int64) string {
+	var buf [48]byte
+	p := append(buf[:0], 'W', '/', '"')
+	p = strconv.AppendInt(p, size, 16)
+	p = append(p, '-')
+	p = strconv.AppendInt(p, modUnix, 16)
+	p = append(p, '"')
+	return string(p)
+}
+
+func isWithinBasePath(basePath, target string) bool {
+	if target == basePath {
+		return true
+	}
+	if basePath == "" || basePath == "." {
+		return target != ".." &&
+			!strings.HasPrefix(target, ".."+string(filepath.Separator)) &&
+			!filepath.IsAbs(target)
+	}
+	return strings.HasPrefix(target, basePath+string(filepath.Separator))
+}
+
+func matchIfRange(ifRange, etag string, fileInfo os.FileInfo) bool {
+	ifRange = strings.TrimSpace(ifRange)
+	if ifRange == "" {
+		return true
+	}
+	// RFC 9110 §13.1.5: weak ETags cannot satisfy If-Range; ETag comparison must be strong.
+	if strings.HasPrefix(ifRange, "W/") || strings.HasPrefix(ifRange, "w/") {
+		return false
+	}
+	if strings.HasPrefix(ifRange, `"`) {
+		return etag != "" && !strings.HasPrefix(etag, "W/") && ifRange == etag
+	}
+	if fileInfo == nil {
+		return false
+	}
+	t, err := http.ParseTime(ifRange)
+	if err != nil {
+		t, err = time.Parse(time.RFC1123, ifRange)
+		if err != nil {
+			return false
+		}
+	}
+	return t.UTC().Equal(fileInfo.ModTime().UTC().Truncate(time.Second))
+}
+
 func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelector) elton.Handler {
 	cacheArr := []string{
 		"public",
@@ -197,6 +338,13 @@ func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelecto
 	skipper := getSkipper(config.Skipper)
 	// convert different os file path
 	basePath := filepath.Join(config.Path, "")
+	var fallbackPath string
+	if config.FallbackFile != "" {
+		fallbackPath = filepath.Join(basePath, config.FallbackFile)
+		if !isWithinBasePath(basePath, fallbackPath) {
+			panic(ErrStaticServeOutOfPath)
+		}
+	}
 	noCacheRegexp := config.NoCacheRegexp
 	return func(c *elton.Context) error {
 		if skipper(c) {
@@ -223,13 +371,8 @@ func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelecto
 		}
 
 		// 检查文件（路径）是否包括.
-		if config.DenyDot {
-			arr := strings.Split(file, string(filepath.Separator))
-			for _, item := range arr {
-				if item != "" && item[0] == '.' {
-					return ErrStaticServeNotAllowAccessDot
-				}
-			}
+		if config.DenyDot && hasDotPathSegment(file) {
+			return ErrStaticServeNotAllowAccessDot
 		}
 
 		// 禁止 querystring
@@ -249,6 +392,10 @@ func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelecto
 		}
 
 		exists := staticFile.Exists(file)
+		if !exists && fallbackPath != "" && file != fallbackPath && staticFile.Exists(fallbackPath) {
+			file = fallbackPath
+			exists = true
+		}
 		if !exists {
 			if config.NotFoundNext {
 				return c.Next()
@@ -267,20 +414,24 @@ func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelecto
 			fileBuf = buf
 		}
 
-		// 弱eTag与last-modified均依赖file info，只读取一次
+		// 弱eTag、last-modified与range长度均依赖file info，只读取一次
 		var fileInfo os.FileInfo
-		if (!config.DisableETag && !config.EnableStrongETag) || !config.DisableLastModified {
+		if (!config.DisableETag && !config.EnableStrongETag) ||
+			!config.DisableLastModified ||
+			(encoding == "" && fileBuf == nil) {
 			fileInfo = staticFile.Stat(file)
 		}
 
+		var currentETag string
 		if !config.DisableETag {
 			if config.EnableStrongETag {
 				if eTag := genETag(fileBuf); eTag != "" {
+					currentETag = eTag
 					c.SetHeader(elton.HeaderETag, eTag)
 				}
 			} else if fileInfo != nil {
-				eTag := fmt.Sprintf(`W/"%x-%x"`, fileInfo.Size(), fileInfo.ModTime().Unix())
-				c.SetHeader(elton.HeaderETag, eTag)
+				currentETag = formatWeakFileETag(fileInfo.Size(), fileInfo.ModTime().Unix())
+				c.SetHeader(elton.HeaderETag, currentETag)
 			}
 		}
 
@@ -312,6 +463,58 @@ func NewEncodingStaticServe(config StaticServeConfig, selector EncodingFsSelecto
 		} else {
 			c.SetHeader(elton.HeaderCacheControl, cacheControl)
 		}
+
+		// 单段字节 Range 请求支持（仅非预压缩且为 GET/HEAD 且总长度已知）
+		var totalSize int64 = -1
+		if fileBuf != nil {
+			totalSize = int64(len(fileBuf))
+		} else if fileInfo != nil {
+			totalSize = fileInfo.Size()
+		}
+		if encoding == "" && totalSize >= 0 {
+			c.SetHeader("Accept-Ranges", "bytes")
+			if rangeHdr := c.GetRequestHeader("Range"); rangeHdr != "" &&
+				(c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead) &&
+				matchIfRange(c.GetRequestHeader("If-Range"), currentETag, fileInfo) {
+				start, end, ok, unsatisfiable, ignore := parseByteRange(rangeHdr, totalSize)
+				if unsatisfiable {
+					c.SetHeader("Content-Range", "bytes */"+strconv.FormatInt(totalSize, 10))
+					return getStaticServeError("range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+				}
+				if ok && !ignore {
+					rangeLen := end - start + 1
+					if fileBuf != nil {
+						c.SetHeader("Content-Range", formatContentRange(start, end, totalSize))
+						c.StatusCode = http.StatusPartialContent
+						c.BodyBuffer = bytes.NewBuffer(fileBuf[start : end+1])
+						return c.Next()
+					}
+					r, e := staticFile.NewReader(file)
+					if e != nil {
+						return getStaticServeError(e.Error(), http.StatusBadRequest)
+					}
+					if rs, isSeeker := r.(io.ReadSeeker); isSeeker {
+						if _, seekErr := rs.Seek(start, io.SeekStart); seekErr != nil {
+							_ = r.Close()
+							return getStaticServeError(seekErr.Error(), http.StatusBadRequest)
+						}
+						c.SetHeader("Content-Range", formatContentRange(start, end, totalSize))
+						c.SetHeader(elton.HeaderContentLength, strconv.FormatInt(rangeLen, 10))
+						c.StatusCode = http.StatusPartialContent
+						c.Body = &limitedReadCloser{
+							Reader: io.LimitReader(rs, rangeLen),
+							Closer: r,
+						}
+						return c.Next()
+					}
+					// Non-seekable reader: fall through to serve full body as 200.
+					c.StatusCode = http.StatusOK
+					c.Body = r
+					return c.Next()
+				}
+			}
+		}
+
 		if fileBuf != nil {
 			c.StatusCode = http.StatusOK
 			c.BodyBuffer = bytes.NewBuffer(fileBuf)

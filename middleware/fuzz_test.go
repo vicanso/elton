@@ -138,3 +138,54 @@ func FuzzCacheResponseRoundTrip(f *testing.F) {
 		}
 	})
 }
+
+// FuzzAcceptEncoding 确保 RFC 9110 Accept-Encoding 解析器在任意输入下不 panic
+func FuzzAcceptEncoding(f *testing.F) {
+	f.Add("", "gzip")
+	f.Add("gzip, deflate, br;q=0.9, zstd;q=1.0", "br")
+	f.Add("*;q=0.5, gzip;q=0", "gzip")
+	f.Add("gzip;q=1.0001;invalid=", "gzip")
+	f.Fuzz(func(t *testing.T, header, encoding string) {
+		q, ok := parseAcceptEncodingQuality(header, encoding)
+		if ok && (q <= 0 || q > 1) {
+			t.Fatalf("matched quality out of bounds: %v", q)
+		}
+	})
+}
+
+// FuzzGetCacheMaxAge 确保 Cache-Control max-age 解析器在任意 header 值下不 panic
+func FuzzGetCacheMaxAge(f *testing.F) {
+	f.Add("public, max-age=60, s-maxage=120", "10")
+	f.Add("PRIVATE, NO-STORE, max-age=60", "")
+	f.Add("max-age=0, max-age=abc, s-maxage=-5", "999")
+	f.Fuzz(func(t *testing.T, cc, age string) {
+		h := http.Header{}
+		if cc != "" {
+			h.Set(elton.HeaderCacheControl, cc)
+		}
+		if age != "" {
+			h.Set(HeaderAge, age)
+		}
+		got := GetCacheMaxAge(h)
+		if age == "" && got < 0 {
+			t.Fatalf("unexpected negative cache age without Age header: %d", got)
+		}
+	})
+}
+
+// FuzzParseByteRange 确保 HTTP Range 解析器在任意输入与尺寸下不 panic 且范围始终合法
+func FuzzParseByteRange(f *testing.F) {
+	f.Add("bytes=0-3", int64(10))
+	f.Add("bytes=-5", int64(10))
+	f.Add("bytes=4-", int64(10))
+	f.Add("bytes=0-1, 2-3", int64(10))
+	f.Add("bytes=100-", int64(0))
+	f.Fuzz(func(t *testing.T, hdr string, total int64) {
+		s, e, ok, _, _ := parseByteRange(hdr, total)
+		if ok {
+			if total <= 0 || s < 0 || e < s || e >= total {
+				t.Fatalf("invalid range (%d, %d) for total %d", s, e, total)
+			}
+		}
+	})
+}

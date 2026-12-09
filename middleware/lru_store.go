@@ -24,6 +24,8 @@ package middleware
 import (
 	"context"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -31,9 +33,19 @@ import (
 
 var _ CacheStore = (*LRUStore)(nil)
 
+// LRUStoreConfig configures an LRUStore with optional max entries and byte budget.
+type LRUStoreConfig struct {
+	MaxEntries int
+	MaxBytes   int64
+	UsePeek    bool
+}
+
 type LRUStore struct {
-	usePeek bool
-	store   *lru.Cache[string, []byte]
+	usePeek   bool
+	maxBytes  int64
+	mu        sync.Mutex
+	currBytes atomic.Int64
+	store     *lru.Cache[string, []byte]
 }
 
 // 存储布局为 [过期时间戳(4字节,大端,单位秒)][payload]，
@@ -42,6 +54,16 @@ const expiredByteSize = 4
 
 func nowSeconds() uint32 {
 	return uint32(time.Now().Unix())
+}
+
+// Len returns the number of entries currently stored.
+func (s *LRUStore) Len() int {
+	return s.store.Len()
+}
+
+// Bytes returns the total tracked bytes when MaxBytes is configured.
+func (s *LRUStore) Bytes() int64 {
+	return s.currBytes.Load()
 }
 
 func (s *LRUStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -64,24 +86,60 @@ func (s *LRUStore) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s *LRUStore) Set(ctx context.Context, key string, data []byte, ttl time.Duration) error {
+	entrySize := int64(len(data) + expiredByteSize)
+	if s.maxBytes > 0 && entrySize > s.maxBytes {
+		return nil
+	}
 	buf := make([]byte, len(data)+expiredByteSize)
 	expired := nowSeconds() + uint32(ttl/time.Second)
 	binary.BigEndian.PutUint32(buf, expired)
 	copy(buf[expiredByteSize:], data)
+	if s.maxBytes > 0 {
+		s.mu.Lock()
+		if old, exists := s.store.Peek(key); exists {
+			s.currBytes.Add(-int64(len(old)))
+		}
+		s.currBytes.Add(int64(len(buf)))
+		s.store.Add(key, buf)
+		for s.currBytes.Load() > s.maxBytes {
+			if _, _, ok := s.store.RemoveOldest(); !ok {
+				break
+			}
+		}
+		s.mu.Unlock()
+		return nil
+	}
 	s.store.Add(key, buf)
 	return nil
 }
 
-func newLRUStore(size int, usePeek bool) *LRUStore {
+// NewLRUStoreWithConfig creates an LRUStore with entry and optional byte capacity limits.
+func NewLRUStoreWithConfig(cfg LRUStoreConfig) *LRUStore {
+	size := cfg.MaxEntries
 	if size <= 0 {
 		size = 128
 	}
-	// 只要size > 0则不会出错
-	s, _ := lru.New[string, []byte](size)
-	return &LRUStore{
-		usePeek: usePeek,
-		store:   s,
+	ls := &LRUStore{
+		usePeek:  cfg.UsePeek,
+		maxBytes: cfg.MaxBytes,
 	}
+	if cfg.MaxBytes > 0 {
+		s, _ := lru.NewWithEvict(size, func(_ string, value []byte) {
+			ls.currBytes.Add(-int64(len(value)))
+		})
+		ls.store = s
+	} else {
+		s, _ := lru.New[string, []byte](size)
+		ls.store = s
+	}
+	return ls
+}
+
+func newLRUStore(size int, usePeek bool) *LRUStore {
+	return NewLRUStoreWithConfig(LRUStoreConfig{
+		MaxEntries: size,
+		UsePeek:    usePeek,
+	})
 }
 
 // NewPeekLRUStore creates a lru store use peek

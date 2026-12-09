@@ -29,10 +29,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/textproto"
 	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +55,11 @@ const (
 	// StatusClosed closed status
 	StatusClosed
 )
+
+// DefaultReadHeaderTimeout default read header timeout for http server created by New.
+const DefaultReadHeaderTimeout = 10 * time.Second
+
+var canonContentLength = textproto.CanonicalMIMEHeaderKey(HeaderContentLength)
 
 // ErrServerNotInitialized the http server of elton is not initialized
 var ErrServerNotInitialized = errors.New("server is not initialized")
@@ -80,11 +88,16 @@ type (
 		EnableTrace bool
 		// SignedKeys signed keys
 		SignedKeys SignedKeysGenerator
+		// TrustedProxies restricts which remote addresses are trusted for X-Forwarded-For / X-Real-IP.
+		// nil preserves legacy behavior; non-nil empty slice trusts no proxies (always RemoteAddr).
+		TrustedProxies []netip.Prefix
 
 		// status of elton
 		status atomic.Int32
-		// mux is the standard library router (Go 1.22+ patterns / wildcards)
-		mux *http.ServeMux
+		// router is the built-in zero-alloc radix router.
+		router *radixRouter
+		// fallbacks caches global middleware + 404/405 terminal chains.
+		fallbacks atomic.Pointer[fallbackEntries]
 		// routers all router infos
 		routers []RouterInfo
 		// middlewares middleware function
@@ -101,11 +114,23 @@ type (
 		functionInfos map[uintptr]string
 		// functionInfosMutex protects functionInfos for concurrent access
 		functionInfosMutex sync.RWMutex
-		// keygrip 缓存：避免每次 SignedCookie 都 keygrip.New
+		// funcNameVer increments whenever SetFunctionName updates functionInfos.
+		funcNameVer atomic.Uint64
+		// keygrip cache: lock-free fast path via atomic.Pointer; kgMu serializes rebuilds.
 		kgMu    sync.Mutex
-		kgKeys  []string
-		kg      *keygrip.Keygrip
+		kgCache atomic.Pointer[cachedKeygrip]
 		ctxPool sync.Pool
+	}
+
+	cachedKeygrip struct {
+		keys []string
+		kg   *keygrip.Keygrip
+	}
+
+	fallbackEntries struct {
+		notFound         *routeEntry
+		methodNotAllowed *routeEntry
+		redirect         *routeEntry
 	}
 
 	// Router router
@@ -151,7 +176,8 @@ func DefaultSkipper(c *Context) bool {
 func New() *Elton {
 	e := NewWithoutServer()
 	s := &http.Server{
-		Handler: e,
+		Handler:           e,
+		ReadHeaderTimeout: DefaultReadHeaderTimeout,
 	}
 	e.Server = s
 	return e
@@ -160,9 +186,10 @@ func New() *Elton {
 // NewWithoutServer returns a new elton instance without http server
 func NewWithoutServer() *Elton {
 	e := &Elton{
-		mux:           http.NewServeMux(),
+		router:        newRadixRouter(),
 		functionInfos: make(map[uintptr]string),
 	}
+	e.funcNameVer.Store(1)
 	e.ctxPool.New = func() any {
 		c := &Context{
 			elton:        e,
@@ -172,6 +199,7 @@ func NewWithoutServer() *Elton {
 		c.initBoundNext()
 		return c
 	}
+	e.rebuildFallbacks()
 	return e
 }
 
@@ -193,20 +221,57 @@ func IsIntranet(s string) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
+// SetTrustedProxies configures CIDRs/IPs whose X-Forwarded-For / X-Real-IP headers are trusted.
+// Calling SetTrustedProxies() with no arguments sets an empty allowlist (trust no proxies).
+func (e *Elton) SetTrustedProxies(cidrs ...string) error {
+	if len(cidrs) == 0 {
+		e.TrustedProxies = []netip.Prefix{}
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(cidrs))
+	for _, s := range cidrs {
+		s = strings.TrimSpace(s)
+		if p, err := netip.ParsePrefix(s); err == nil {
+			addr := p.Addr().Unmap()
+			// Preserve prefix length adjusted for unmapped IPv4-in-IPv6 if needed.
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(addr, p.Bits()-96)
+			}
+			prefixes = append(prefixes, p)
+			continue
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			return fmt.Errorf("invalid trusted proxy %q: %w", s, err)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	e.TrustedProxies = prefixes
+	return nil
+}
+
 // SetFunctionName sets the name of handler function,
 // it will use to http timing
 func (e *Elton) SetFunctionName(fn any, name string) {
 	p := reflect.ValueOf(fn).Pointer()
 	e.functionInfosMutex.Lock()
+	if e.functionInfos == nil {
+		e.functionInfos = make(map[uintptr]string)
+	}
 	e.functionInfos[p] = name
 	e.functionInfosMutex.Unlock()
+	e.funcNameVer.Add(1)
 }
 
 // GetFunctionName return the name of handler function
 func (e *Elton) GetFunctionName(fn any) string {
 	p := reflect.ValueOf(fn).Pointer()
 	e.functionInfosMutex.RLock()
-	name := e.functionInfos[p]
+	var name string
+	if e.functionInfos != nil {
+		name = e.functionInfos[p]
+	}
 	e.functionInfosMutex.RUnlock()
 	if name != "" {
 		return name
@@ -218,13 +283,19 @@ func (e *Elton) GetFunctionName(fn any) string {
 func (e *Elton) ensureFunctionName(fn any) string {
 	p := reflect.ValueOf(fn).Pointer()
 	e.functionInfosMutex.RLock()
-	name := e.functionInfos[p]
+	var name string
+	if e.functionInfos != nil {
+		name = e.functionInfos[p]
+	}
 	e.functionInfosMutex.RUnlock()
 	if name != "" {
 		return name
 	}
 	name = runtime.FuncForPC(p).Name()
 	e.functionInfosMutex.Lock()
+	if e.functionInfos == nil {
+		e.functionInfos = make(map[uintptr]string)
+	}
 	// double-check：并发 ensure 时只写一次
 	if existing := e.functionInfos[p]; existing != "" {
 		name = existing
@@ -238,10 +309,39 @@ func (e *Elton) ensureFunctionName(fn any) string {
 // functionNameLocked resolves name; caller must hold functionInfosMutex (RLock).
 func (e *Elton) functionNameLocked(fn Handler) string {
 	p := reflect.ValueOf(fn).Pointer()
-	if name := e.functionInfos[p]; name != "" {
-		return name
+	if e.functionInfos != nil {
+		if name := e.functionInfos[p]; name != "" {
+			return name
+		}
 	}
 	return runtime.FuncForPC(p).Name()
+}
+
+func (entry *routeEntry) getHandlerNames(e *Elton) []string {
+	ver := e.funcNameVer.Load()
+	entry.namesMu.RLock()
+	if entry.nameVer == ver && len(entry.handlerNames) == len(entry.handlers) {
+		names := entry.handlerNames
+		entry.namesMu.RUnlock()
+		return names
+	}
+	entry.namesMu.RUnlock()
+
+	entry.namesMu.Lock()
+	defer entry.namesMu.Unlock()
+	ver = e.funcNameVer.Load()
+	if entry.nameVer == ver && len(entry.handlerNames) == len(entry.handlers) {
+		return entry.handlerNames
+	}
+	names := make([]string, len(entry.handlers))
+	e.functionInfosMutex.RLock()
+	for i, fn := range entry.handlers {
+		names[i] = e.functionNameLocked(fn)
+	}
+	e.functionInfosMutex.RUnlock()
+	entry.handlerNames = names
+	entry.nameVer = ver
+	return names
 }
 
 // keygrip returns a cached keygrip for SignedKeys, rebuilding when keys change.
@@ -253,14 +353,20 @@ func (e *Elton) keygrip() *keygrip.Keygrip {
 	if len(keys) == 0 {
 		return nil
 	}
+	if cur := e.kgCache.Load(); cur != nil && slices.Equal(cur.keys, keys) {
+		return cur.kg
+	}
 	e.kgMu.Lock()
 	defer e.kgMu.Unlock()
-	if e.kg != nil && slices.Equal(e.kgKeys, keys) {
-		return e.kg
+	if cur := e.kgCache.Load(); cur != nil && slices.Equal(cur.keys, keys) {
+		return cur.kg
 	}
-	e.kgKeys = slices.Clone(keys)
-	e.kg = keygrip.New(keys)
-	return e.kg
+	next := &cachedKeygrip{
+		keys: slices.Clone(keys),
+		kg:   keygrip.New(keys),
+	}
+	e.kgCache.Store(next)
+	return next.kg
 }
 
 // ListenAndServe listens the addr and serve http,
@@ -343,6 +449,64 @@ func (e *Elton) Running() bool {
 	return e.Status() == StatusRunning
 }
 
+func (e *Elton) notFoundTerminal(c *Context) error {
+	c.StatusCode = http.StatusNotFound
+	c.Committed = true
+	n := e.notFound(c.Response, c.Request)
+	c.AddWrittenBytes(int64(n))
+	return nil
+}
+
+func (e *Elton) methodNotAllowedTerminal(c *Context) error {
+	if c.allowHeader != "" {
+		c.SetHeader("Allow", c.allowHeader)
+	}
+	c.StatusCode = http.StatusMethodNotAllowed
+	c.Committed = true
+	n := e.methodNotAllowed(c.Response, c.Request)
+	c.AddWrittenBytes(int64(n))
+	return nil
+}
+
+func sanitizeRedirectPath(path string) string {
+	for strings.HasPrefix(path, "//") {
+		path = path[1:]
+	}
+	return path
+}
+
+func (e *Elton) redirectTerminal(c *Context) error {
+	target := sanitizeRedirectPath(c.redirectTarget)
+	if c.Request != nil && c.Request.URL != nil && c.Request.URL.RawQuery != "" {
+		target += "?" + c.Request.URL.RawQuery
+	}
+	c.StatusCode = http.StatusMovedPermanently
+	c.Committed = true
+	http.Redirect(c.Response, c.Request, target, http.StatusMovedPermanently)
+	return nil
+}
+
+func (e *Elton) rebuildFallbacks() {
+	n := len(e.middlewares)
+	nfHandlers := make([]Handler, n+1)
+	copy(nfHandlers, e.middlewares)
+	nfHandlers[n] = e.notFoundTerminal
+
+	mnaHandlers := make([]Handler, n+1)
+	copy(mnaHandlers, e.middlewares)
+	mnaHandlers[n] = e.methodNotAllowedTerminal
+
+	redirectHandlers := make([]Handler, n+1)
+	copy(redirectHandlers, e.middlewares)
+	redirectHandlers[n] = e.redirectTerminal
+
+	e.fallbacks.Store(&fallbackEntries{
+		notFound:         &routeEntry{handlers: nfHandlers},
+		methodNotAllowed: &routeEntry{handlers: mnaHandlers},
+		redirect:         &routeEntry{handlers: redirectHandlers},
+	})
+}
+
 // ServeHTTP http handler
 func (e *Elton) ServeHTTP(resp http.ResponseWriter, req *http.Request) {
 	status := e.Status()
@@ -359,28 +523,135 @@ func (e *Elton) ServeHTTP(resp http.ResponseWriter, req *http.Request) {
 		preHandler(req)
 	}
 
-	// Single ServeMux match: PathValue is filled here. edgeWriter lets elton routes
-	// mark themselves handled; mux-internal 404/405 are replaced by elton handlers,
-	// while redirects (and other non-route mux responses) are flushed as-is.
-	// edgeWriter is pooled; handlers must detach it from Context before return
-	// (see detachEdgeFromContext in the route HandleFunc).
-	ew := acquireEdgeWriter(resp)
-	e.mux.ServeHTTP(ew, req)
-	if !ew.handled {
-		switch ew.status {
-		case http.StatusMethodNotAllowed:
-			if allow := ew.Header().Get("Allow"); allow != "" {
-				resp.Header().Set("Allow", allow)
+	c := e.ctxPool.Get().(*Context)
+	c.Reset()
+	c.Request = req
+	c.Response = resp
+	defer func() {
+		if c.isReuse() {
+			e.ctxPool.Put(c)
+		}
+	}()
+
+	entry, redirectPath, allow := e.router.lookup(req.Method, req.URL.Path, c.Params)
+	if redirectPath != "" {
+		c.redirectTarget = redirectPath
+		fb := e.fallbacks.Load()
+		if fb != nil && fb.redirect != nil {
+			entry = fb.redirect
+		} else {
+			_ = e.redirectTerminal(c)
+			return
+		}
+	} else if entry == nil {
+		fb := e.fallbacks.Load()
+		if allow != "" {
+			c.allowHeader = allow
+			if fb != nil {
+				entry = fb.methodNotAllowed
+			} else {
+				_ = e.methodNotAllowedTerminal(c)
+				return
 			}
-			e.methodNotAllowed(resp, req)
-		case http.StatusNotFound, 0:
-			e.notFound(resp, req)
-		default:
-			// trailing-slash redirect, sanitizing redirect, etc.
-			ew.flush()
+		} else {
+			if fb != nil {
+				entry = fb.notFound
+			} else {
+				_ = e.notFoundTerminal(c)
+				return
+			}
 		}
 	}
-	releaseEdgeWriter(ew)
+
+	e.executeChain(c, entry)
+}
+
+func (e *Elton) executeChain(c *Context, entry *routeEntry) {
+	c.handlers = entry.handlers
+	c.handlerIndex = -1
+	c.Route = entry.route
+
+	if e.GenerateID != nil {
+		c.ID = e.GenerateID()
+	}
+	if len(e.beforeListeners) > 0 {
+		e.emitBefore(c)
+	}
+	if len(e.doneListeners) > 0 {
+		defer e.emitDone(c)
+	}
+
+	if e.EnableTrace {
+		handlers := entry.handlers
+		maxNext := len(handlers)
+		c.traceVal = Trace{
+			Infos: c.traceInfosBuf[:0],
+		}
+		if cap(c.traceVal.Infos) < maxNext {
+			c.traceVal.Infos = make(TraceInfos, 0, maxNext)
+			c.traceInfosBuf = c.traceVal.Infos
+		}
+		if cap(c.traceBuf) < maxNext {
+			c.traceBuf = make([]TraceInfo, maxNext)
+		} else {
+			c.traceBuf = c.traceBuf[:maxNext]
+		}
+		trace := &c.traceVal
+		c.activeTrace = trace
+		c.WithContext(context.WithValue(c.Context(), ContextTraceKey, trace))
+		c.handlerNames = entry.getHandlerNames(e)
+	}
+
+	err := c.Next()
+	if c.activeTrace != nil {
+		c.activeTrace.Calculate()
+		if len(e.traceListeners) > 0 {
+			e.EmitTrace(c, c.activeTrace.Infos)
+		}
+	}
+	if err != nil {
+		e.EmitError(c, err)
+	}
+	// 如果已commit 表示返回数据已设置，无需处理
+	if c.Committed {
+		return
+	}
+	c.Committed = true
+	// 如果出错则触发出错处理，返回
+	if err != nil {
+		// 出错时reader body不会被输出，关闭避免资源泄漏
+		c.closeReaderBody()
+		e.error(c, err)
+		return
+	}
+	// 需要在设置status code之前设置响应长度
+	if c.BodyBuffer != nil {
+		// BodyBuffer优先输出，若Body为未使用的reader则关闭
+		c.closeReaderBody()
+		c.Response.Header()[canonContentLength] = []string{strconv.Itoa(c.BodyBuffer.Len())}
+	}
+	if c.StatusCode != 0 {
+		c.Response.WriteHeader(c.StatusCode)
+	}
+	if c.BodyBuffer != nil {
+		n, responseErr := c.Response.Write(c.BodyBuffer.Bytes())
+		c.AddWrittenBytes(int64(n))
+		if responseErr != nil {
+			e.EmitError(c, responseErr)
+		}
+	} else if c.IsReaderBody() {
+		r, _ := c.Body.(io.Reader)
+		_, pipeErr := c.Pipe(r)
+		if pipeErr != nil {
+			e.EmitError(c, pipeErr)
+		}
+	} else if wt, ok := c.Body.(io.WriterTo); ok {
+		n, writeErr := wt.WriteTo(c.Response)
+		c.AddWrittenBytes(n)
+		if writeErr != nil {
+			e.EmitError(c, writeErr)
+		}
+	}
 }
 
 // Routers returns routers of elton
@@ -396,9 +667,8 @@ func (e *Elton) Routers() []RouterInfo {
 //   - c.Committed 为 true 时 Next 短路，不再执行后续 handler；
 //   - 链执行完成后，统一将 BodyBuffer（或 reader 类型的 Body）写出至响应。
 //
-// path 使用 net/http ServeMux 模式（Go 1.22+）：{name}、{name...}、{$}；
-// 仍兼容段首 :name 与末尾 /*（分别转为 {name}、{path...}）。
-// 注册 pattern 为 "METHOD path"；冲突的 pattern 会 panic（标准库行为）。
+// path 支持 {name}、{name...}、{$}，并兼容段首 :name 与末尾 /*（分别转为 {name}、{path...}）。
+// 冲突或重复的 pattern 会 panic。
 //
 // 注意：应在 Listen 前完成 Use + 路由注册。某路由注册之后再 Use 的中间件
 // 不会作用于该路由（链在 Handle 时已快照）。
@@ -408,129 +678,21 @@ func (e *Elton) Handle(method, path string, handlerList ...Handler) *Elton {
 	}
 
 	path = normalizeRoutePath(path)
-	paramNames := extractParamNames(path)
 
 	// Snapshot: later e.Use does not change already-registered routes.
 	handlers := make([]Handler, 0, len(e.middlewares)+len(handlerList))
 	handlers = append(handlers, e.middlewares...)
 	handlers = append(handlers, handlerList...)
 
+	entry := &routeEntry{
+		route:    path,
+		handlers: handlers,
+	}
+	e.router.add(method, path, entry)
+
 	e.routers = append(e.routers, RouterInfo{
 		Method: method,
 		Route:  path,
-	})
-
-	pattern := path
-	if method != "" {
-		pattern = method + " " + path
-	}
-
-	e.mux.HandleFunc(pattern, func(resp http.ResponseWriter, req *http.Request) {
-		// Mark before any write so application 404/405 is not treated as mux miss.
-		markRouteHandled(resp)
-
-		c := e.ctxPool.Get().(*Context)
-		c.Reset()
-		c.Request = req
-		c.Response = resp
-		c.handlers = handlers
-		c.handlerIndex = -1
-		// Detach edgeWriter before this func returns so ServeHTTP can pool it safely.
-		// Also returns Context to the pool when reuse is allowed.
-		defer func() {
-			detachEdgeFromContext(c)
-			if c.isReuse() {
-				e.ctxPool.Put(c)
-			}
-		}()
-
-		if e.GenerateID != nil {
-			c.ID = e.GenerateID()
-		}
-		// Fill Params in one pass with pre-sized slices (ToMap / Values[0] / tests).
-		if n := len(paramNames); n > 0 {
-			p := c.Params
-			if cap(p.Keys) < n {
-				p.Keys = make([]string, n)
-				p.Values = make([]string, n)
-			} else {
-				p.Keys = p.Keys[:n]
-				p.Values = p.Values[:n]
-			}
-			for i, name := range paramNames {
-				p.Keys[i] = name
-				p.Values[i] = req.PathValue(name)
-			}
-		}
-
-		if e.beforeListeners != nil {
-			e.emitBefore(c)
-		}
-		if e.doneListeners != nil {
-			defer e.emitDone(c)
-		}
-		c.Route = path
-
-		if e.EnableTrace {
-			maxNext := len(handlers)
-			trace := &Trace{
-				Infos: make(TraceInfos, 0, maxNext),
-			}
-			c.activeTrace = trace
-			c.WithContext(context.WithValue(c.Context(), ContextTraceKey, trace))
-			if cap(c.handlerNames) < maxNext {
-				c.handlerNames = make([]string, maxNext)
-			} else {
-				c.handlerNames = c.handlerNames[:maxNext]
-			}
-			e.functionInfosMutex.RLock()
-			for i := range maxNext {
-				c.handlerNames[i] = e.functionNameLocked(handlers[i])
-			}
-			e.functionInfosMutex.RUnlock()
-		}
-
-		err := c.Next()
-		if c.activeTrace != nil {
-			c.activeTrace.Calculate()
-			e.EmitTrace(c, c.activeTrace.Infos)
-		}
-		if err != nil {
-			e.EmitError(c, err)
-		}
-		// 如果已commit 表示返回数据已设置，无需处理
-		if c.Committed {
-			return
-		}
-		c.Committed = true
-		// 如果出错则触发出错处理，返回
-		if err != nil {
-			// 出错时reader body不会被输出，关闭避免资源泄漏
-			c.closeReaderBody()
-			e.error(c, err)
-			return
-		}
-		// 需要在设置status code之前设置响应长度
-		if c.BodyBuffer != nil {
-			// BodyBuffer优先输出，若Body为未使用的reader则关闭
-			c.closeReaderBody()
-			c.SetHeader(HeaderContentLength, strconv.Itoa(c.BodyBuffer.Len()))
-		}
-		if c.StatusCode != 0 {
-			c.Response.WriteHeader(c.StatusCode)
-		}
-		if c.BodyBuffer != nil {
-			_, responseErr := c.Response.Write(c.BodyBuffer.Bytes())
-			if responseErr != nil {
-				e.EmitError(c, responseErr)
-			}
-		} else if c.IsReaderBody() {
-			r, _ := c.Body.(io.Reader)
-			_, pipeErr := c.Pipe(r)
-			if pipeErr != nil {
-				e.EmitError(c, pipeErr)
-			}
-		}
 	})
 	return e
 }
@@ -580,6 +742,11 @@ func (e *Elton) ALL(path string, handlerList ...Handler) *Elton {
 	return e.Multi(methods, path, handlerList...)
 }
 
+// Any registers handlerList to match any HTTP method for path.
+func (e *Elton) Any(path string, handlerList ...Handler) *Elton {
+	return e.Handle("", path, handlerList...)
+}
+
 // Multi adds multi method
 func (e *Elton) Multi(methods []string, path string, handlerList ...Handler) *Elton {
 	for _, method := range methods {
@@ -594,6 +761,7 @@ func (e *Elton) Use(handlerList ...Handler) *Elton {
 		e.ensureFunctionName(fn)
 	}
 	e.middlewares = append(e.middlewares, handlerList...)
+	e.rebuildFallbacks()
 	return e
 }
 
@@ -610,44 +778,41 @@ func (e *Elton) Pre(handlerList ...PreHandler) *Elton {
 }
 
 // notFound not found handle
-func (e *Elton) notFound(resp http.ResponseWriter, req *http.Request) *Elton {
+func (e *Elton) notFound(resp http.ResponseWriter, req *http.Request) int {
 	if e.NotFoundHandler != nil {
 		e.NotFoundHandler(resp, req)
-		return e
+		return 0
 	}
 	resp.WriteHeader(http.StatusNotFound)
-	_, err := resp.Write([]byte("Not Found"))
+	n, err := resp.Write([]byte("Not Found"))
 	if err != nil {
 		e.emitError(resp, req, err)
 	}
-	return e
+	return n
 }
 
 // methodNotAllowed method not allowed handle
-func (e *Elton) methodNotAllowed(resp http.ResponseWriter, req *http.Request) *Elton {
+func (e *Elton) methodNotAllowed(resp http.ResponseWriter, req *http.Request) int {
 	if e.MethodNotAllowedHandler != nil {
 		e.MethodNotAllowedHandler(resp, req)
-		return e
+		return 0
 	}
 	resp.WriteHeader(http.StatusMethodNotAllowed)
-	_, err := resp.Write([]byte("Method Not Allowed"))
+	n, err := resp.Write([]byte("Method Not Allowed"))
 	if err != nil {
 		e.emitError(resp, req, err)
 	}
-	return e
+	return n
 }
 
 // error error handle
 func (e *Elton) error(c *Context, err error) *Elton {
 	// 出错时清除部分响应头
-	for _, key := range []string{
-		HeaderETag,
-		HeaderLastModified,
-		HeaderContentEncoding,
-		HeaderContentLength,
-	} {
-		c.SetHeader(key, "")
-	}
+	h := c.Header()
+	h.Del(HeaderETag)
+	h.Del(HeaderLastModified)
+	h.Del(HeaderContentEncoding)
+	h.Del(HeaderContentLength)
 	if e.ErrorHandler != nil {
 		e.ErrorHandler(c, err)
 		return e
@@ -661,8 +826,10 @@ func (e *Elton) error(c *Context, err error) *Elton {
 		status = he.StatusCode
 		message = he.Error()
 	}
+	c.StatusCode = status
 	resp.WriteHeader(status)
-	_, err = resp.Write([]byte(message))
+	n, err := resp.Write([]byte(message))
+	c.AddWrittenBytes(int64(n))
 	if err != nil {
 		e.EmitError(c, err)
 	}
@@ -764,7 +931,15 @@ func (g *Group) NewGroup(path string, handlerList ...Handler) *Group {
 	return child
 }
 
-func (g *Group) handle(method, path string, handlerList ...Handler) *Group {
+// Use appends middleware handlers to the group.
+// Handlers apply to routes and subgroups added after Use is called.
+func (g *Group) Use(handlerList ...Handler) *Group {
+	g.HandlerList = append(g.HandlerList, handlerList...)
+	return g
+}
+
+// Handle adds a route handler for the specified HTTP method and path within the group.
+func (g *Group) Handle(method, path string, handlerList ...Handler) *Group {
 	g.routers = append(g.routers, &Router{
 		Method:     method,
 		Path:       g.Path + path,
@@ -775,42 +950,42 @@ func (g *Group) handle(method, path string, handlerList ...Handler) *Group {
 
 // GET adds http get method handler to group
 func (g *Group) GET(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodGet, path, handlerList...)
+	return g.Handle(http.MethodGet, path, handlerList...)
 }
 
 // POST adds http post method handler to group
 func (g *Group) POST(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodPost, path, handlerList...)
+	return g.Handle(http.MethodPost, path, handlerList...)
 }
 
 // PUT adds http put method handler to group
 func (g *Group) PUT(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodPut, path, handlerList...)
+	return g.Handle(http.MethodPut, path, handlerList...)
 }
 
 // PATCH adds http patch method handler to group
 func (g *Group) PATCH(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodPatch, path, handlerList...)
+	return g.Handle(http.MethodPatch, path, handlerList...)
 }
 
 // DELETE adds http delete method handler to group
 func (g *Group) DELETE(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodDelete, path, handlerList...)
+	return g.Handle(http.MethodDelete, path, handlerList...)
 }
 
 // HEAD adds http head method handler to group
 func (g *Group) HEAD(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodHead, path, handlerList...)
+	return g.Handle(http.MethodHead, path, handlerList...)
 }
 
 // OPTIONS adds http options method handler to group
 func (g *Group) OPTIONS(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodOptions, path, handlerList...)
+	return g.Handle(http.MethodOptions, path, handlerList...)
 }
 
 // TRACE adds http trace method handler to group
 func (g *Group) TRACE(path string, handlerList ...Handler) *Group {
-	return g.handle(http.MethodTrace, path, handlerList...)
+	return g.Handle(http.MethodTrace, path, handlerList...)
 }
 
 // ALL adds http all methods handler to group
@@ -818,12 +993,75 @@ func (g *Group) ALL(path string, handlerList ...Handler) *Group {
 	return g.Multi(methods, path, handlerList...)
 }
 
+// Any registers handlerList to match any HTTP method for path within the group.
+func (g *Group) Any(path string, handlerList ...Handler) *Group {
+	return g.Handle("", path, handlerList...)
+}
+
 // Multi adds multi http methods handler to group
 func (g *Group) Multi(methods []string, path string, handlerList ...Handler) *Group {
 	for _, method := range methods {
-		g.handle(method, path, handlerList...)
+		g.Handle(method, path, handlerList...)
 	}
 	return g
+}
+
+type trackedResponseWriter struct {
+	http.ResponseWriter
+	ctx         *Context
+	wroteHeader bool
+}
+
+func (w *trackedResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *trackedResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.ctx.StatusCode = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackedResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if w.ctx.StatusCode == 0 {
+			w.ctx.StatusCode = http.StatusOK
+		}
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.ctx.AddWrittenBytes(int64(n))
+	return n, err
+}
+
+// WrapHandler adapts a standard http.Handler into an elton.Handler.
+// It marks Context.Committed true and tracks status code and written bytes.
+func WrapHandler(h http.Handler) Handler {
+	if h == nil {
+		panic(errors.New("http handler is nil"))
+	}
+	return func(c *Context) error {
+		tw := trackedResponseWriter{
+			ResponseWriter: c.Response,
+			ctx:            c,
+		}
+		c.Committed = true
+		h.ServeHTTP(&tw, c.Request)
+		if !tw.wroteHeader && c.StatusCode == 0 {
+			c.StatusCode = http.StatusOK
+		}
+		return nil
+	}
+}
+
+// WrapHandlerFunc adapts a standard http.HandlerFunc into an elton.Handler.
+func WrapHandlerFunc(fn http.HandlerFunc) Handler {
+	if fn == nil {
+		panic(errors.New("http handler func is nil"))
+	}
+	return WrapHandler(fn)
 }
 
 // Compose composes handler list as a handler

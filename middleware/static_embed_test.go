@@ -148,4 +148,14 @@ func TestTarFS(t *testing.T) {
 	// 不存在的 tar 文件
 	missing := NewTarFS(filepath.Join(dir, "no-such.tar"))
 	assert.False(missing.Exists("hello.txt"))
+	_, err = missing.NewReader("hello.txt")
+	assert.NotNil(err)
+
+	// EmbedStaticFS missing file paths
+	efs := NewEmbedStaticFS(assetFS, "")
+	assert.False(efs.Exists("does-not-exist-anywhere.bin"))
+	_, err = efs.NewReader("does-not-exist-anywhere.bin")
+	assert.NotNil(err)
+	c := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.NotNil(efs.SendFile(c, "does-not-exist-anywhere.bin"))
 }

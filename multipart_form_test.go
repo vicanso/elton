@@ -25,6 +25,7 @@ package elton
 import (
 	"bytes"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -50,8 +51,18 @@ func TestMultipartForm(t *testing.T) {
 	assert.True(strings.HasPrefix(form.ContentType(), "multipart/form-data; boundary="))
 	r, err := form.Reader()
 	assert.Nil(err)
+	// Writer handle must already be closed before Reader() opens read handle
+	assert.Nil(form.file)
 	buf, err := io.ReadAll(r)
 	assert.Nil(err)
+	assert.Nil(r.Close())
+	tmp := form.tmpfile
+	assert.Nil(form.Close())
+	// Idempotent Close and temp file removal check
+	assert.Nil(form.Close())
+	_, statErr := os.Stat(tmp)
+	assert.True(os.IsNotExist(statErr))
+
 	str := string(buf)
 	assert.True(strings.Contains(str, "Hello world!"))
 	assert.True(strings.Contains(str, `Content-Disposition: form-data; name="file"; filename="test.txt"`))
@@ -64,7 +75,18 @@ func TestTestMultipartFormClose(t *testing.T) {
 	form := NewMultipartForm()
 	err := form.AddField("a", "1")
 	assert.Nil(err)
+	tmp := form.tmpfile
 
 	err = form.Close()
 	assert.Nil(err)
+	assert.Nil(form.file)
+	assert.Nil(form.Close())
+	_, statErr := os.Stat(tmp)
+	assert.True(os.IsNotExist(statErr))
+
+	emptyForm := NewMultipartForm()
+	_, err = emptyForm.Reader()
+	assert.NotNil(err)
+	assert.Nil(emptyForm.Close())
+	assert.NotNil(emptyForm.AddFile("bad", "/no/such/file/does/not/exist"))
 }

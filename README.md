@@ -8,12 +8,15 @@
 Elton的实现参考了[koa](https://github.com/koajs/koa)以及[echo](https://github.com/labstack/echo)，中间件的调用为洋葱模型：请求由外至内，响应由内至外。主要特性如下：
 
 - 处理函数（中间件）均以返回error的形式响应出错，方便使用统一的出错处理中间件将出错统一转换为对应的输出（JSON），并根据出错的类型等生成各类统计分析
-- 成功响应数据直接赋值至Context.Body（any），由统一的响应中间件将其转换为对应的输出（JSON，XML）
+- 成功响应数据直接赋值至Context.Body（any），由统一的响应中间件（基于 Go 1.27 `encoding/json/v2` 流式编码，支持 `ResponderConfig.Stream` 直写响应流）将其转换为对应的输出（JSON，XML）；亦支持 `c.SSE`、`Group.Use`、`WrapHandler`（适配标准 `http.Handler`）与 `TrustedProxies` 可信代理校验等实用能力
+- 内置零分配 Radix 路由器与丰富的零额外依赖中间件（`RateLimiter`、`CSRF`、`SecurityHeaders`、`HealthCheck`、`SlogLogger` 等）
 - 支持不同种类的事件，如`OnBefore`、`OnDone`、`OnError`等，方便添加各类统计行为
 
 如何使用`elton`开发WEB后端程序，可以参考[一步一步学习如何使用elton](https://treexie.gitbook.io/elton-beginner/)
 
 ## 安装
+
+最低要求 **Go 1.27**。
 
 ```bash
 go get github.com/vicanso/elton/v2
@@ -95,7 +98,7 @@ e.Method(path string, ...func(*elton.Context) error)
 
 ### 路由示例
 
-路由使用 Go 1.22+ 标准库 [`net/http.ServeMux`](https://pkg.go.dev/net/http#ServeMux) 的 pattern（`{name}`、`{name...}`、方法匹配）。
+路由使用内置零分配 Radix 路由器，兼容 Go 1.22+ pattern（`{name}`、`{name...}`、`{$}` 及方法匹配），也兼容 `:name` 与末尾 `/*`，取参统一使用 `c.Param(name)`。
 
 ```go
 // 带参数路由
@@ -206,45 +209,25 @@ func main() {
 ## bench
 
 ```bash
-go test -bench=. -benchmem ./...
+go test -run=^$ -bench=. -benchmem -benchtime=250ms -count=5 ./...
 ```
 
-参考结果（darwin/arm64，elton 2.0 / Go 1.24+）：
+参考对比（Apple M4 Pro / darwin/arm64，Go 1.26.3，5 轮中位数；更多条目见 [性能测试](./docs/performances.md)）：
 
-```
-goos: darwin
-goarch: arm64
-pkg: github.com/vicanso/elton/v2
-BenchmarkRoutes-12                 	18873722	        55.69 ns/op	     120 B/op	       2 allocs/op
-BenchmarkGetFunctionName-12        	295134098	         4.082 ns/op	       0 B/op	       0 allocs/op
-BenchmarkContextGet-12             	57954447	        20.43 ns/op	       0 B/op	       0 allocs/op
-BenchmarkContextNewMap-12          	227259025	         5.333 ns/op	       0 B/op	       0 allocs/op
-BenchmarkConvertServerTiming-12    	 3219936	       367.6 ns/op	     360 B/op	      11 allocs/op
-BenchmarkStatus-12                 	1000000000	         0.2438 ns/op	       0 B/op	       0 allocs/op
-BenchmarkFresh-12                  	 2878122	       407.8 ns/op	     326 B/op	       8 allocs/op
-BenchmarkStatic-12                 	   64177	     17887 ns/op	   21147 B/op	     471 allocs/op
-BenchmarkGitHubAPI-12              	   40027	     29236 ns/op	   26832 B/op	     609 allocs/op
-BenchmarkGplusAPI-12               	  837277	      1295 ns/op	    1744 B/op	      39 allocs/op
-BenchmarkParseAPI-12               	  445596	      2526 ns/op	    3479 B/op	      78 allocs/op
-BenchmarkRWMutexSignedKeys-12      	313402153	         3.828 ns/op	       0 B/op	       0 allocs/op
-BenchmarkAtomicSignedKeys-12       	1000000000	         0.7715 ns/op	       0 B/op	       0 allocs/op
-BenchmarkReadAllInitCap-12         	     520	   2258030 ns/op	73546877 B/op	      14 allocs/op
-PASS
-ok  	github.com/vicanso/elton/v2
-goos: darwin
-goarch: arm64
-pkg: github.com/vicanso/elton/v2/middleware
-BenchmarkBodyParserBufferPool-12    	  219397	      5430 ns/op	   23393 B/op	      24 allocs/op
-BenchmarkGenETag-12                 	  878080	      1370 ns/op	     128 B/op	       5 allocs/op
-BenchmarkMd5-12                     	  251551	      4744 ns/op	      96 B/op	       5 allocs/op
-BenchmarkNewShortHTTPHeader-12      	23356375	        51.05 ns/op	      80 B/op	       2 allocs/op
-BenchmarkNewHTTPHeader-12           	17233610	        69.85 ns/op	      88 B/op	       3 allocs/op
-BenchmarkNewHTTPHeaders-12          	 1528754	       797.2 ns/op	    1136 B/op	      23 allocs/op
-BenchmarkHTTPHeaderMarshal-12       	 1501634	       797.6 ns/op	     920 B/op	      16 allocs/op
-BenchmarkToHTTPHeader-12            	 1452776	       842.2 ns/op	    1272 B/op	      34 allocs/op
-BenchmarkHTTPHeaderUnmarshal-12     	  513957	      2328 ns/op	    1216 B/op	      36 allocs/op
-BenchmarkLRUStore-12                	13680637	        87.71 ns/op	      16 B/op	       1 allocs/op
-BenchmarkProxy-12                   	   25860	     45085 ns/op	   20476 B/op	     112 allocs/op
-PASS
-ok  	github.com/vicanso/elton/v2/middleware
-```
+| Benchmark | Before (ns/op) | After (ns/op) | 加速比 | Before (B/op) | After (B/op) | 内存变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| `BenchmarkRoutes` | 53.6 | 24.7 | 2.17x | 0 | 0 | 0.0% |
+| `BenchmarkStatic` | 20057.0 | 6399.0 | 3.13x | 1456 | 1049 | -28.0% |
+| `BenchmarkGitHubAPI` | 56544.0 | 16065.0 | 3.52x | 23362 | 1323 | -94.3% |
+| `BenchmarkGplusAPI` | 2934.0 | 761.2 | 3.85x | 1151 | 112 | -90.3% |
+| `BenchmarkParseAPI` | 4693.0 | 1302.0 | 3.60x | 1346 | 202 | -85.0% |
+| `BenchmarkFresh` | 376.1 | 61.7 | 6.09x | 326 | 0 | -100.0% |
+| `BenchmarkCompressGzip` | 54246.0 | 2692.0 | 20.15x | 787036 | 17738 | -97.7% |
+| `BenchmarkCompressBrotli` | 68422.0 | 22464.0 | 3.05x | 685678 | 19873 | -97.1% |
+| `BenchmarkCompressZstd` | 477527.0 | 7663.0 | 62.32x | 68365165 | 8288 | -100.0% |
+| `BenchmarkCacheFetch` | 118569.0 | 13678.0 | 8.67x | 2202201 | 1703 | -99.9% |
+| `BenchmarkCacheHit` | 578.7 | 217.7 | 2.66x | 792 | 136 | -82.8% |
+| `BenchmarkNewHTTPHeaders` | 708.6 | 216.8 | 3.27x | 1136 | 240 | -78.9% |
+| `BenchmarkLoggerTiny` | 181.3 | 88.3 | 2.05x | 184 | 48 | -73.9% |
+| `BenchmarkE2ERecommendedGET` | 735.8 | 429.3 | 1.71x | 362 | 144 | -60.2% |
+| `BenchmarkE2EFullStackCompressed` | 4390.0 | 3851.0 | 1.14x | 5324 | 181 | -96.6% |

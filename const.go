@@ -108,6 +108,11 @@ const (
 	MIMEApplicationJSON = "application/json; charset=utf-8"
 	// MIMEBinary binary data
 	MIMEBinary = "application/octet-stream"
+	// MIMETextEventStream server-sent events
+	MIMETextEventStream = "text/event-stream"
+
+	// maxPooledBufferCap caps pooled buffer retention at 64KB to prevent memory bloat.
+	maxPooledBufferCap = 64 * 1024
 
 	// Gzip gzip compress
 	Gzip = "gzip"

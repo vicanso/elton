@@ -24,15 +24,17 @@ package middleware
 
 import (
 	"bytes"
-	"compress/gzip"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/vicanso/elton/v2"
 	"github.com/vicanso/hes"
 )
@@ -62,6 +64,8 @@ type (
 		Limit int
 		// InitCap the initial capacity of buffer
 		InitCap int
+		// Methods HTTP methods to parse; defaults to POST, PUT, PATCH when empty
+		Methods []string
 		// Decoders decode list
 		Decoders            []BodyDecoder
 		Skipper             elton.Skipper
@@ -70,8 +74,18 @@ type (
 		OnBeforeDecode func(*elton.Context) error
 	}
 
+	// limitedBodyDecoder optionally caps decompressed output size to prevent zip bombs.
+	limitedBodyDecoder interface {
+		BodyDecoder
+		DecodeLimit(c *elton.Context, originalData []byte, limit int64) ([]byte, error)
+	}
+
 	// gzip decoder
 	gzipDecoder struct{}
+	// br decoder
+	brDecoder struct{}
+	// zstd decoder
+	zstdDecoder struct{}
 	// json decoder
 	jsonDecoder struct{}
 	// form url encoded decoder
@@ -85,7 +99,21 @@ var (
 		StatusCode: http.StatusBadRequest,
 	}
 	jsonBytes = []byte("{}[]")
+
+	canonBPContentEncoding = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentEncoding)
+	canonBPContentType     = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentType)
+	canonBPContentLength   = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentLength)
 )
+
+func reqHeaderFirst(req *http.Request, canonKey string) string {
+	if req == nil || req.Header == nil {
+		return ""
+	}
+	if vals := req.Header[canonKey]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
 
 func isBodyMethod(method string) bool {
 	switch method {
@@ -96,18 +124,99 @@ func isBodyMethod(method string) bool {
 	}
 }
 
+func readLimitedDecompressed(r io.Reader, initCap int, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		out := bytes.NewBuffer(make([]byte, 0, max(256, initCap)))
+		if _, err := out.ReadFrom(r); err != nil {
+			return nil, err
+		}
+		return out.Bytes(), nil
+	}
+	out := bytes.NewBuffer(make([]byte, 0, min(max(256, initCap), int(limit))))
+	if _, err := out.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(out.Len()) > limit {
+		return nil, hes.New(
+			fmt.Sprintf("decompressed body is too large, it should be <= %d", limit),
+			hes.WithStatus(http.StatusRequestEntityTooLarge),
+			hes.WithCategory(ErrBodyParserCategory),
+		)
+	}
+	return out.Bytes(), nil
+}
+
 func (gd *gzipDecoder) Validate(c *elton.Context) bool {
-	return c.GetRequestHeader(elton.HeaderContentEncoding) == elton.Gzip
+	return reqHeaderFirst(c.Request, canonBPContentEncoding) == elton.Gzip
 }
 
 func (gd *gzipDecoder) Decode(c *elton.Context, originalData []byte) (data []byte, err error) {
-	c.SetRequestHeader(elton.HeaderContentEncoding, "")
-	c.SetRequestHeader(elton.HeaderContentLength, "")
-	return doGunzip(originalData)
+	return gd.DecodeLimit(c, originalData, 0)
+}
+
+func (gd *gzipDecoder) DecodeLimit(c *elton.Context, originalData []byte, limit int64) ([]byte, error) {
+	delete(c.Request.Header, canonBPContentEncoding)
+	delete(c.Request.Header, canonBPContentLength)
+	p, err := acquireGzipReader(originalData)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseGzipReader(p)
+	return readLimitedDecompressed(p.gr, len(originalData)*2, limit)
+}
+
+func (bd *brDecoder) Validate(c *elton.Context) bool {
+	return reqHeaderFirst(c.Request, canonBPContentEncoding) == elton.Br
+}
+
+func (bd *brDecoder) Decode(c *elton.Context, originalData []byte) ([]byte, error) {
+	return bd.DecodeLimit(c, originalData, 0)
+}
+
+func (bd *brDecoder) DecodeLimit(c *elton.Context, originalData []byte, limit int64) ([]byte, error) {
+	delete(c.Request.Header, canonBPContentEncoding)
+	delete(c.Request.Header, canonBPContentLength)
+	p := brotliReaderPool.Get().(*pooledBrotliReader)
+	p.br.Reset(originalData)
+	if err := p.r.Reset(&p.br); err != nil {
+		p.br.Reset(nil)
+		brotliReaderPool.Put(p)
+		return nil, err
+	}
+	data, err := readLimitedDecompressed(p.r, len(originalData)*2, limit)
+	p.br.Reset(nil)
+	brotliReaderPool.Put(p)
+	return data, err
+}
+
+func (zd *zstdDecoder) Validate(c *elton.Context) bool {
+	return reqHeaderFirst(c.Request, canonBPContentEncoding) == elton.Zstd
+}
+
+func (zd *zstdDecoder) Decode(c *elton.Context, originalData []byte) ([]byte, error) {
+	return zd.DecodeLimit(c, originalData, 0)
+}
+
+func (zd *zstdDecoder) DecodeLimit(c *elton.Context, originalData []byte, limit int64) ([]byte, error) {
+	delete(c.Request.Header, canonBPContentEncoding)
+	delete(c.Request.Header, canonBPContentLength)
+	if limit <= 0 {
+		buf, err := ZstdDecompress(originalData)
+		if err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	zr, err := zstd.NewReader(bytes.NewReader(originalData))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return readLimitedDecompressed(zr, len(originalData)*2, limit)
 }
 
 func (jd *jsonDecoder) Validate(c *elton.Context) bool {
-	mimeType, _, _ := strings.Cut(c.GetRequestHeader(elton.HeaderContentType), ";")
+	mimeType, _, _ := strings.Cut(reqHeaderFirst(c.Request, canonBPContentType), ";")
 	return mimeType == jsonContentType
 }
 func (jd *jsonDecoder) Decode(c *elton.Context, originalData []byte) ([]byte, error) {
@@ -131,7 +240,7 @@ func (jd *jsonDecoder) Decode(c *elton.Context, originalData []byte) ([]byte, er
 }
 
 func (fd *formURLEncodedDecoder) Validate(c *elton.Context) bool {
-	mimeType, _, _ := strings.Cut(c.GetRequestHeader(elton.HeaderContentType), ";")
+	mimeType, _, _ := strings.Cut(reqHeaderFirst(c.Request, canonBPContentType), ";")
 	return mimeType == formURLEncodedContentType
 }
 
@@ -155,7 +264,7 @@ func (fd *formURLEncodedDecoder) Decode(c *elton.Context, originalData []byte) (
 		// 同 key 多值保持为字符串数组；单值与多值类型仍可能不一致（form 固有问题）
 		m[key] = values
 	}
-	data, err := json.Marshal(m)
+	data, err := jsonv2.Marshal(m, jsonv2.Deterministic(true))
 	if err != nil {
 		return nil, hes.Wrap(err)
 	}
@@ -172,6 +281,16 @@ func NewGzipDecoder() BodyDecoder {
 	return &gzipDecoder{}
 }
 
+// NewBrDecoder returns a new brotli decoder
+func NewBrDecoder() BodyDecoder {
+	return &brDecoder{}
+}
+
+// NewZstdDecoder returns a new zstd decoder
+func NewZstdDecoder() BodyDecoder {
+	return &zstdDecoder{}
+}
+
 // NewJSONDecoder returns a new json decoder, it only support application/json
 func NewJSONDecoder() BodyDecoder {
 	return &jsonDecoder{}
@@ -184,13 +303,13 @@ func NewFormURLEncodedDecoder() BodyDecoder {
 
 // DefaultJSONContentTypeValidate for validate json content type
 func DefaultJSONContentTypeValidate(c *elton.Context) bool {
-	ct := c.GetRequestHeader(elton.HeaderContentType)
+	ct := reqHeaderFirst(c.Request, canonBPContentType)
 	return strings.HasPrefix(ct, jsonContentType)
 }
 
 // DefaultJSONAndFormContentTypeValidate for validate json content type and form url encoded content type
 func DefaultJSONAndFormContentTypeValidate(c *elton.Context) bool {
-	ct := c.GetRequestHeader(elton.HeaderContentType)
+	ct := reqHeaderFirst(c.Request, canonBPContentType)
 	if strings.HasPrefix(ct, jsonContentType) {
 		return true
 	}
@@ -207,18 +326,6 @@ func NewDefaultBodyParser() elton.Handler {
 	conf.AddDecoder(NewGzipDecoder())
 	conf.AddDecoder(NewJSONDecoder())
 	return NewBodyParser(conf)
-}
-
-// doGunzip gunzip
-func doGunzip(buf []byte) ([]byte, error) {
-	r, err := gzip.NewReader(bytes.NewBuffer(buf))
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		_ = r.Close()
-	}()
-	return io.ReadAll(r)
 }
 
 type maxBytesReader struct {
@@ -261,6 +368,30 @@ func (l *maxBytesReader) Close() error {
 	return l.r.Close()
 }
 
+var maxBytesReaderPool = sync.Pool{
+	New: func() any {
+		return &maxBytesReader{}
+	},
+}
+
+func acquireMaxBytesReader(r io.ReadCloser, n int64) *maxBytesReader {
+	mr := maxBytesReaderPool.Get().(*maxBytesReader)
+	mr.r = r
+	mr.max = n
+	mr.n = n
+	mr.err = nil
+	return mr
+}
+
+func releaseMaxBytesReader(mr *maxBytesReader) {
+	if mr == nil {
+		return
+	}
+	mr.r = nil
+	mr.err = nil
+	maxBytesReaderPool.Put(mr)
+}
+
 // MaxBytesReader returns a reader which limits the max size of the data,
 // it works like http.MaxBytesReader
 func MaxBytesReader(r io.ReadCloser, n int64) io.ReadCloser {
@@ -279,24 +410,30 @@ type requestBodyReader struct {
 func (rr *requestBodyReader) ReadAll(c *elton.Context) ([]byte, error) {
 	r := c.Request.Body
 	limit := rr.limit
+	var mr *maxBytesReader
 	if limit > 0 {
-		r = MaxBytesReader(r, int64(limit))
+		mr = acquireMaxBytesReader(r, int64(limit))
+		r = mr
 	}
 	defer func() {
 		_ = r.Close()
+		if mr != nil {
+			releaseMaxBytesReader(mr)
+		}
 	}()
 	var body []byte
 	var err error
-	contentLength := c.GetRequestHeader(elton.HeaderContentLength)
-	// 有合法 Content-Length 时预分配；容量不得超过 limit，避免恶意 CL 放大内存
 	initCap := 0
-	if contentLength != "" {
+	if cl := c.Request.ContentLength; cl > 0 {
+		initCap = int(cl)
+	} else if contentLength := reqHeaderFirst(c.Request, canonBPContentLength); contentLength != "" {
 		if n, parseErr := strconv.Atoi(contentLength); parseErr == nil && n > 0 {
 			initCap = n
-			if limit > 0 && initCap > limit {
-				initCap = limit
-			}
 		}
+	}
+	// 容量不得超过 limit，避免恶意 CL 放大内存
+	if limit > 0 && initCap > limit {
+		initCap = limit
 	}
 	if initCap > 0 {
 		body, err = elton.ReadAllInitCap(r, initCap)
@@ -338,17 +475,33 @@ func NewBodyParser(config BodyParserConfig) elton.Handler {
 	if contentTypeValidate == nil {
 		contentTypeValidate = DefaultJSONContentTypeValidate
 	}
+	var allowedMethods map[string]struct{}
+	if len(config.Methods) > 0 {
+		allowedMethods = make(map[string]struct{}, len(config.Methods))
+		for _, m := range config.Methods {
+			allowedMethods[strings.ToUpper(m)] = struct{}{}
+		}
+	}
+	decoders := config.Decoders
+	onBeforeDecode := config.OnBeforeDecode
 	// requestBodyReader无可变状态，可安全并发复用
 	bodyReader := &requestBodyReader{
 		bufferPool: elton.NewBufferPool(initCap),
 		limit:      limit,
 	}
 	return func(c *elton.Context) error {
-		if skipper(c) || c.RequestBody != nil || !contentTypeValidate(c) {
+		if skipper(c) || c.RequestBody != nil {
 			return c.Next()
 		}
-		// 对于非提交数据的method跳过
-		if !isBodyMethod(c.Request.Method) {
+		// 先检查请求方法，避免 GET/HEAD 等无请求体请求重复读取 Content-Type 头
+		if allowedMethods != nil {
+			if _, ok := allowedMethods[c.Request.Method]; !ok {
+				return c.Next()
+			}
+		} else if !isBodyMethod(c.Request.Method) {
+			return c.Next()
+		}
+		if !contentTypeValidate(c) {
 			return c.Next()
 		}
 		body, err := bodyReader.ReadAll(c)
@@ -358,15 +511,16 @@ func NewBodyParser(config BodyParserConfig) elton.Handler {
 		c.RequestBody = body
 
 		// 是否有设置on before decode
-		if config.OnBeforeDecode != nil {
-			err := config.OnBeforeDecode(c)
+		if onBeforeDecode != nil {
+			err := onBeforeDecode(c)
 			if err != nil {
 				return err
 			}
 		}
 
-		matchDecoders := make([]BodyDecoder, 0)
-		for _, decoder := range config.Decoders {
+		var matchedBuf [8]BodyDecoder
+		matchDecoders := matchedBuf[:0]
+		for _, decoder := range decoders {
 			if decoder.Validate(c) {
 				matchDecoders = append(matchDecoders, decoder)
 			}
@@ -377,6 +531,15 @@ func NewBodyParser(config BodyParserConfig) elton.Handler {
 		}
 
 		for _, decoder := range matchDecoders {
+			if limit > 0 {
+				if ld, ok := decoder.(limitedBodyDecoder); ok {
+					body, err = ld.DecodeLimit(c, body, int64(limit))
+					if err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			body, err = decoder.Decode(c, body)
 			if err != nil {
 				return err

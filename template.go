@@ -27,6 +27,7 @@ import (
 	"context"
 	"html/template"
 	"os"
+	"sync"
 )
 
 type TemplateParser interface {
@@ -69,7 +70,24 @@ func NewHTMLTemplate(read ReadFile) *HTMLTemplate {
 }
 
 type HTMLTemplate struct {
-	readFile ReadFile
+	readFile    ReadFile
+	EnableCache bool
+	textCache   sync.Map
+	fileCache   sync.Map
+}
+
+// ClearCache clears all cached parsed templates.
+func (ht *HTMLTemplate) ClearCache() {
+	ht.textCache.Clear()
+	ht.fileCache.Clear()
+}
+
+func (ht *HTMLTemplate) execute(tpl *template.Template, data any) (string, error) {
+	var b bytes.Buffer
+	if err := tpl.Execute(&b, data); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }
 
 func (ht *HTMLTemplate) render(name, text string, data any) (string, error) {
@@ -77,21 +95,32 @@ func (ht *HTMLTemplate) render(name, text string, data any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b := bytes.Buffer{}
-	err = tpl.Execute(&b, data)
-	if err != nil {
-		return "", err
-	}
-	return b.String(), nil
+	return ht.execute(tpl, data)
 }
 
-// Render renders the text using text/template
+// Render renders the text using html/template
 func (ht *HTMLTemplate) Render(ctx context.Context, text string, data any) (string, error) {
+	if ht.EnableCache {
+		if cached, ok := ht.textCache.Load(text); ok {
+			return ht.execute(cached.(*template.Template), data)
+		}
+		tpl, err := template.New("").Parse(text)
+		if err != nil {
+			return "", err
+		}
+		ht.textCache.Store(text, tpl)
+		return ht.execute(tpl, data)
+	}
 	return ht.render("", text, data)
 }
 
-// Render renders the text of file using text/template
+// RenderFile renders the text of file using html/template
 func (ht *HTMLTemplate) RenderFile(ctx context.Context, filename string, data any) (string, error) {
+	if ht.EnableCache {
+		if cached, ok := ht.fileCache.Load(filename); ok {
+			return ht.execute(cached.(*template.Template), data)
+		}
+	}
 	read := ht.readFile
 	if read == nil {
 		read = os.ReadFile
@@ -99,6 +128,14 @@ func (ht *HTMLTemplate) RenderFile(ctx context.Context, filename string, data an
 	buf, err := read(filename)
 	if err != nil {
 		return "", err
+	}
+	if ht.EnableCache {
+		tpl, err := template.New(filename).Parse(string(buf))
+		if err != nil {
+			return "", err
+		}
+		ht.fileCache.Store(filename, tpl)
+		return ht.execute(tpl, data)
 	}
 	return ht.render(filename, string(buf), data)
 }

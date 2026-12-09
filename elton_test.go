@@ -25,13 +25,21 @@ package elton
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -830,6 +838,389 @@ func TestGracefulClose(t *testing.T) {
 		<-done
 		assert.Equal(StatusClosed, e.Status(), "server status should be closed")
 	})
+}
+
+func TestNilServerLifecycleErrors(t *testing.T) {
+	assert := assert.New(t)
+	e := NewWithoutServer()
+	assert.Equal(ErrServerNotInitialized, e.ListenAndServe(":0"))
+	assert.Equal(ErrServerNotInitialized, e.ListenAndServeTLS(":0", "cert", "key"))
+	assert.Equal(ErrServerNotInitialized, e.Serve(nil))
+	assert.Equal(ErrServerNotInitialized, e.Close())
+	assert.Equal(ErrServerNotInitialized, e.Shutdown(context.Background()))
+}
+
+func TestListenAndServeTLS(t *testing.T) {
+	assert := assert.New(t)
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	assert.Nil(err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	assert.Nil(err)
+	certOut, err := os.Create(certFile)
+	assert.Nil(err)
+	assert.Nil(pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	assert.Nil(certOut.Close())
+
+	keyBytes, err := x509.MarshalECPrivateKey(priv)
+	assert.Nil(err)
+	keyOut, err := os.Create(keyFile)
+	assert.Nil(err)
+	assert.Nil(pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes}))
+	assert.Nil(keyOut.Close())
+
+	// Pick an unused port via net.Listen then pass addr to ListenAndServeTLS.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.Nil(err)
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	e := New()
+	e.GET("/tls", func(c *Context) error {
+		c.BodyBuffer = bytes.NewBufferString("tls-ok")
+		return nil
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- e.ListenAndServeTLS(addr, certFile, keyFile)
+	}()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	var resp *http.Response
+	for i := 0; i < 30; i++ {
+		resp, err = client.Get("https://" + addr + "/tls")
+		if err == nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	assert.Nil(err)
+	if resp != nil {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		assert.Equal(http.StatusOK, resp.StatusCode)
+		assert.Equal("tls-ok", string(body))
+	}
+	assert.Nil(e.Close())
+	srvErr := <-errCh
+	assert.Equal(http.ErrServerClosed, srvErr)
+}
+
+func TestGroupUseAndFallbackMiddlewarePipeline(t *testing.T) {
+	assert := assert.New(t)
+	e := NewWithoutServer()
+
+	beforeCount := 0
+	doneCount := 0
+	mwSeen := 0
+	e.OnBefore(func(_ *Context) { beforeCount++ })
+	e.OnDone(func(_ *Context) { doneCount++ })
+	e.Use(func(c *Context) error {
+		mwSeen++
+		c.SetHeader("X-Global", "1")
+		return c.Next()
+	})
+
+	g := NewGroup("/v2")
+	g.Use(func(c *Context) error {
+		c.Set("group", "yes")
+		return c.Next()
+	})
+	g.GET("/hello", func(c *Context) error {
+		c.BodyBuffer = bytes.NewBufferString(GetContextValue[string](c, "group"))
+		return nil
+	})
+	e.AddGroup(g)
+
+	// Matched group route
+	resp := httptest.NewRecorder()
+	e.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/v2/hello", nil))
+	assert.Equal(http.StatusOK, resp.Code)
+	assert.Equal("yes", resp.Body.String())
+	assert.Equal("1", resp.Header().Get("X-Global"))
+
+	// 404 traverses global middleware + OnBefore/OnDone
+	resp = httptest.NewRecorder()
+	e.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	assert.Equal(http.StatusNotFound, resp.Code)
+	assert.Equal("1", resp.Header().Get("X-Global"))
+
+	// 405 traverses global middleware + OnBefore/OnDone and sets Allow
+	resp = httptest.NewRecorder()
+	e.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/v2/hello", nil))
+	assert.Equal(http.StatusMethodNotAllowed, resp.Code)
+	assert.Equal("1", resp.Header().Get("X-Global"))
+	assert.Contains(resp.Header().Get("Allow"), http.MethodGet)
+
+	assert.Equal(3, beforeCount)
+	assert.Equal(3, doneCount)
+	assert.Equal(3, mwSeen)
+}
+
+func TestSetFunctionNameRefreshesTraceCache(t *testing.T) {
+	assert := assert.New(t)
+	e := NewWithoutServer()
+	e.EnableTrace = true
+
+	var gotName string
+	e.OnTrace(func(_ *Context, infos TraceInfos) {
+		if len(infos) > 0 {
+			gotName = infos[0].Name
+		}
+	})
+	handler := func(c *Context) error { return nil }
+	e.GET("/t", handler)
+
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/t", nil))
+	assert.NotEqual("renamed-handler", gotName)
+
+	// Update name after route registration; trace cache must invalidate via funcNameVer.
+	e.SetFunctionName(handler, "renamed-handler")
+	e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/t", nil))
+	assert.Equal("renamed-handler", gotName)
+
+	// Zero-value Elton SetFunctionName/GetFunctionName/ensureFunctionName
+	bare := &Elton{}
+	fn2 := func(c *Context) error { return nil }
+	assert.NotEmpty(bare.GetFunctionName(fn2))
+	assert.NotEmpty(bare.ensureFunctionName(fn2))
+	bare.SetFunctionName(fn2, "bare-fn")
+	assert.Equal("bare-fn", bare.GetFunctionName(fn2))
+	assert.Equal("bare-fn", bare.ensureFunctionName(fn2))
+}
+
+func TestZeroValueEltonAndKeyRotation(t *testing.T) {
+	assert := assert.New(t)
+
+	// Closed Elton returns 503 and emits error if response write fails
+	closedElton := New()
+	errCount := 0
+	closedElton.OnError(func(_ *Context, _ error) { errCount++ })
+	assert.Nil(closedElton.GracefulClose(context.Background(), 0))
+	resp := httptest.NewRecorder()
+	closedElton.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(http.StatusServiceUnavailable, resp.Code)
+	assert.Equal(0, errCount)
+
+	fw := &failingWriteAfterHeader{err: errors.New("broken pipe")}
+	closedElton.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(1, errCount)
+
+	// NewWithoutServer with no routes/middleware exercises nil fallbacks -> 404
+	emptyElton := NewWithoutServer()
+	resp404 := httptest.NewRecorder()
+	emptyElton.ServeHTTP(resp404, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	assert.Equal(http.StatusNotFound, resp404.Code)
+
+	// Keygrip rebuilds on key rotation
+	sk := &RWMutexSignedKeys{}
+	sk.SetKeys([]string{"key1"})
+	e := NewWithoutServer()
+	e.SignedKeys = sk
+	kg1 := e.keygrip()
+	assert.NotNil(kg1)
+	assert.Equal(kg1, e.keygrip())
+	sk.SetKeys([]string{"key2"})
+	kg2 := e.keygrip()
+	assert.NotNil(kg2)
+	assert.NotSame(kg1, kg2)
+
+	// Fallback Write failure emits error
+	eFail := NewWithoutServer()
+	var emitted []error
+	eFail.OnError(func(_ *Context, err error) {
+		emitted = append(emitted, err)
+	})
+	eFail.POST("/only-post", func(c *Context) error { return nil })
+
+	eFail.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	eFail.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/only-post", nil))
+	assert.Len(emitted, 2)
+}
+
+type failingWriteAfterHeader struct {
+	hdr http.Header
+	err error
+}
+
+func (w *failingWriteAfterHeader) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *failingWriteAfterHeader) WriteHeader(_ int) {}
+
+func (w *failingWriteAfterHeader) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+type writerToStub struct {
+	data []byte
+	err  error
+}
+
+func (s *writerToStub) WriteTo(w io.Writer) (int64, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, err := w.Write(s.data)
+	return int64(n), err
+}
+
+func TestWriterToBodyStreaming(t *testing.T) {
+	assert := assert.New(t)
+	e := NewWithoutServer()
+	var emitted error
+	e.OnError(func(_ *Context, err error) {
+		emitted = err
+	})
+
+	e.GET("/stream-ok", func(c *Context) error {
+		c.StatusCode = http.StatusCreated
+		c.SetHeader(HeaderContentType, MIMEApplicationJSON)
+		c.Body = &writerToStub{data: []byte(`{"stream":true}`)}
+		return nil
+	})
+	e.GET("/stream-err", func(c *Context) error {
+		c.StatusCode = http.StatusOK
+		c.Body = &writerToStub{err: errors.New("stream write boom")}
+		return nil
+	})
+
+	resp := httptest.NewRecorder()
+	e.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/stream-ok", nil))
+	assert.Equal(http.StatusCreated, resp.Code)
+	assert.Equal(MIMEApplicationJSON, resp.Header().Get(HeaderContentType))
+	assert.Equal(`{"stream":true}`, resp.Body.String())
+	assert.Nil(emitted)
+
+	respErr := httptest.NewRecorder()
+	e.ServeHTTP(respErr, httptest.NewRequest(http.MethodGet, "/stream-err", nil))
+	assert.EqualError(emitted, "stream write boom")
+}
+
+func TestReadHeaderTimeoutRedirectAnyGroupHandleAndWrapHandler(t *testing.T) {
+	assert := assert.New(t)
+
+	// New sets DefaultReadHeaderTimeout
+	srvElton := New()
+	assert.Equal(DefaultReadHeaderTimeout, srvElton.Server.ReadHeaderTimeout)
+
+	// 301 trailing-slash redirect traverses global middleware + OnBefore + OnDone + sanitizes //
+	e := NewWithoutServer()
+	beforeCount := 0
+	doneCount := 0
+	var lastStatus int
+	e.OnBefore(func(_ *Context) { beforeCount++ })
+	e.OnDone(func(c *Context) {
+		doneCount++
+		lastStatus = c.StatusCode
+	})
+	e.Use(func(c *Context) error {
+		c.SetHeader("X-Redirect-MW", "ok")
+		return c.Next()
+	})
+	e.GET("/files/{path...}", func(c *Context) error {
+		c.BodyBuffer = bytes.NewBufferString("file:" + c.Param("path"))
+		return nil
+	})
+	resp := httptest.NewRecorder()
+	e.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/files?v=1", nil))
+	assert.Equal(http.StatusMovedPermanently, resp.Code)
+	assert.Equal("/files/?v=1", resp.Header().Get("Location"))
+	assert.Equal("ok", resp.Header().Get("X-Redirect-MW"))
+	assert.Equal(1, beforeCount)
+	assert.Equal(1, doneCount)
+	assert.Equal(http.StatusMovedPermanently, lastStatus)
+
+	assert.Equal("/evil.com/", sanitizeRedirectPath("///evil.com/"))
+
+	// Any, Group.Handle, Group.Any, WrapHandler, WrapHandlerFunc
+	e.Any("/any", WrapHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Wrapped", r.Method)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("any-" + r.Method))
+	}))
+	g := NewGroup("/grp")
+	g.Handle(http.MethodPut, "/item", func(c *Context) error {
+		c.BodyBuffer = bytes.NewBufferString("put-item")
+		return nil
+	})
+	var wrappedBytes int64
+	e.Use(func(c *Context) error {
+		err := c.Next()
+		wrappedBytes = c.WrittenBytes()
+		return err
+	})
+	g.Any("/wild", WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("wild-ok"))
+	})))
+	e.AddGroup(g)
+
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		rAny := httptest.NewRecorder()
+		e.ServeHTTP(rAny, httptest.NewRequest(m, "/any", nil))
+		assert.Equal(http.StatusAccepted, rAny.Code)
+		assert.Equal(m, rAny.Header().Get("X-Wrapped"))
+		assert.Equal("any-"+m, rAny.Body.String())
+	}
+
+	rPut := httptest.NewRecorder()
+	e.ServeHTTP(rPut, httptest.NewRequest(http.MethodPut, "/grp/item", nil))
+	assert.Equal(http.StatusOK, rPut.Code)
+	assert.Equal("put-item", rPut.Body.String())
+
+	rWild := httptest.NewRecorder()
+	e.ServeHTTP(rWild, httptest.NewRequest(http.MethodPatch, "/grp/wild", nil))
+	assert.Equal(http.StatusOK, rWild.Code)
+	assert.Equal("wild-ok", rWild.Body.String())
+
+	// WrapHandler no-body defaults StatusCode 200 and supports ResponseController Flush via Unwrap
+	var wrappedCtx *Context
+	noopHandler := WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+	}))
+	cWrap := NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Nil(noopHandler(cWrap))
+	assert.Equal(http.StatusOK, cWrap.StatusCode)
+	assert.True(cWrap.Committed)
+	_ = wrappedCtx
+	_ = wrappedBytes
+
+	// Explicit middleware checking WrittenBytes with WrapHandler on new route
+	var seenStatus int
+	var seenBytes int64
+	e2 := NewWithoutServer()
+	e2.Use(func(c *Context) error {
+		err := c.Next()
+		seenStatus = c.StatusCode
+		seenBytes = c.WrittenBytes()
+		return err
+	})
+	e2.GET("/std", WrapHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	e2.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/std", nil))
+	assert.Equal(http.StatusOK, seenStatus)
+	assert.Equal(int64(5), seenBytes)
+
+	assert.Panics(func() { WrapHandler(nil) })
+	assert.Panics(func() { WrapHandlerFunc(nil) })
 }
 
 // https://stackoverflow.com/questions/50120427/fail-unit-tests-if-coverage-is-below-certain-percentage

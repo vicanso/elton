@@ -208,3 +208,64 @@ func TestCompressorGetMinLength(t *testing.T) {
 	z.MinLength = 2
 	assert.Equal(2, z.getMinLength())
 }
+
+type closeTrackReader struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (r *closeTrackReader) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestCompressorEdgeAndErrorPaths(t *testing.T) {
+	assert := assert.New(t)
+
+	// Invalid gzip level
+	_, err := GzipCompress([]byte("abc"), 99)
+	assert.NotNil(err)
+	releaseGzipWriter(nil, 6)
+	releaseGzipWriter(nil, 99)
+	releaseGzipReader(nil)
+
+	// Corrupted gzip decompress (first creates pooled reader error, then corrupt body)
+	_, err = GzipDecompress([]byte("bad-gzip"))
+	assert.NotNil(err)
+	validGzip, err := GzipCompress([]byte("hello world"), gzip.DefaultCompression)
+	assert.Nil(err)
+	_, err = GzipDecompress(validGzip.Bytes()[:len(validGzip.Bytes())-2])
+	assert.NotNil(err)
+	// Reuse pooled gzip reader with bad header
+	_, err = GzipDecompress([]byte("bad-gzip-again"))
+	assert.NotNil(err)
+
+	// Brotli level clamping & corrupt decompress
+	assert.Equal(0, normalizeBrotliLevel(-5))
+	assert.Equal(maxBrQuality, normalizeBrotliLevel(99))
+	releaseBrotliWriter(nil, 6)
+	_, err = BrotliDecompress([]byte{0xff, 0xff, 0xff})
+	assert.NotNil(err)
+
+	// Zstd invalid level error, decompress error, and Pipe Closer + pool reuse
+	_, err = ZstdCompress([]byte("abc"), 99)
+	assert.NotNil(err)
+	_, err = ZstdDecompress([]byte("invalid-zstd"))
+	assert.NotNil(err)
+	releaseZstdStreamWriter(nil, zstd.SpeedDefault)
+
+	// Pipe with io.Closer for gzip, br, zstd + double zstd pipe for pool reuse
+	for _, comp := range []Compressor{
+		NewGzipCompressor(),
+		NewBrCompressor(),
+		NewZstdCompressor(),
+		NewZstdCompressor(),
+	} {
+		resp := httptest.NewRecorder()
+		c := elton.NewContext(resp, nil)
+		tr := &closeTrackReader{Reader: bytes.NewReader([]byte(randomString(512)))}
+		c.Body = tr
+		assert.Nil(comp.Pipe(c))
+		assert.True(tr.closed)
+	}
+}

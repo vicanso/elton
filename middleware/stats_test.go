@@ -25,6 +25,7 @@ package middleware
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -114,4 +115,41 @@ func TestStats(t *testing.T) {
 		assert.Equal(tt.statusCode, info.Status)
 
 	}
+
+	t.Run("RequestBodySize after BodyParser, StatusOrInternal, and SSE WrittenBytes", func(t *testing.T) {
+		var captured *StatsInfo
+		e := elton.NewWithoutServer()
+		e.Use(NewError(ErrorConfig{ResponseType: "json"}))
+		e.Use(NewStats(StatsConfig{
+			OnStats: func(info *StatsInfo, _ *elton.Context) {
+				captured = info
+			},
+		}))
+		e.Use(NewDefaultBodyParser())
+		e.POST("/body", func(c *elton.Context) error {
+			c.BodyBuffer = bytes.NewBufferString("resp-ok")
+			return nil
+		})
+		e.GET("/zero-hes", func(_ *elton.Context) error {
+			return &hes.Error{Message: "zero-status"}
+		})
+		e.GET("/sse", func(c *elton.Context) error {
+			sse, err := c.SSE()
+			assert.Nil(err)
+			assert.Nil(sse.SendData("hello-sse"))
+			return nil
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/body", bytes.NewBufferString(`{"hello":"world"}`))
+		req.Header.Set(elton.HeaderContentType, elton.MIMEApplicationJSON)
+		e.ServeHTTP(httptest.NewRecorder(), req)
+		assert.Equal(17, captured.RequestBodySize)
+		assert.Equal(7, captured.Size)
+
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/zero-hes", nil))
+		assert.Equal(http.StatusInternalServerError, captured.Status)
+
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/sse", nil))
+		assert.Equal(len("data: hello-sse\n\n"), captured.Size)
+	})
 }

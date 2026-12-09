@@ -57,6 +57,10 @@ func (sp *simpleBufferPool) Get() *bytes.Buffer {
 }
 
 func (sp *simpleBufferPool) Put(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledBufferCap {
+		return
+	}
+	buf.Reset()
 	sp.pool.Put(buf)
 }
 
@@ -69,7 +73,9 @@ func ReadAllInitCap(r io.Reader, initCap int) ([]byte, error) {
 	if initCap <= 0 {
 		initCap = 512
 	}
-	b := make([]byte, 0, initCap)
+	// Allocate +1 byte when initCap is known (e.g. Content-Length) so the trailing
+	// EOF Read does not double the slice right before returning io.EOF.
+	b := make([]byte, 0, initCap+1)
 	for {
 		if len(b) == cap(b) {
 			// Add more capacity (let append pick how much).

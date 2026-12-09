@@ -142,4 +142,10 @@ func TestBasicAuthSkip(t *testing.T) {
 		assert.Equal(tt.err, err)
 		assert.Equal(tt.headerAuth, c.GetHeader(elton.HeaderWWWAuthenticate))
 	}
+
+	// NewDefaultBasicAuth rejects wrong password in constant time
+	defAuth := NewDefaultBasicAuth("alice", "s3cr3t")
+	cBad := elton.NewContext(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	cBad.Request.SetBasicAuth("alice", "wrong")
+	assert.Equal(ErrBasicAuthUnauthorized, defAuth(cBad))
 }

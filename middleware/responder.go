@@ -23,24 +23,60 @@
 package middleware
 
 import (
-	"bytes"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"io"
 	"net/http"
+	"net/textproto"
 
 	"github.com/vicanso/elton/v2"
 	"github.com/vicanso/hes"
 )
 
+var canonHeaderContentType = textproto.CanonicalMIMEHeaderKey(elton.HeaderContentType)
+
 type (
-	// Config responder config
+	// ResponderConfig responder config
 	ResponderConfig struct {
 		Skipper elton.Skipper
-		// Marshal custom marshal function
+		// Marshal custom marshal function; when nil, encoding/json/v2 MarshalWrite is used
 		Marshal func(v any) ([]byte, error)
+		// Options configures Go 1.27 encoding/json/v2 & jsontext options when Marshal is nil
+		Options []jsonv2.Options
+		// Stream streams structured JSON directly to Response/Compressor via io.WriterTo
+		// without buffering an intermediate BodyBuffer (when Marshal is nil)
+		Stream bool
 		// ContentType response's content type
 		ContentType string
 	}
 )
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	cw.n += int64(n)
+	return n, err
+}
+
+type jsonStreamBody struct {
+	data    any
+	opts    jsonv2.Options
+	hasOpts bool
+}
+
+func (s *jsonStreamBody) WriteTo(w io.Writer) (int64, error) {
+	cw := countingWriter{w: w}
+	var err error
+	if s.hasOpts {
+		err = jsonv2.MarshalWrite(&cw, s.data, s.opts)
+	} else {
+		err = jsonv2.MarshalWrite(&cw, s.data)
+	}
+	return cw.n, err
+}
 
 const (
 	// ErrResponderCategory responder error category
@@ -57,25 +93,27 @@ var (
 	}
 )
 
-// NewDefaultResponder returns a new default responder middleware, it will use json.Marshal and application/json for response.
+// NewDefaultResponder returns a new default responder middleware, using Go 1.27 encoding/json/v2 MarshalWrite and application/json.
 func NewDefaultResponder() elton.Handler {
 	return NewResponder(ResponderConfig{})
 }
 
 // NewResponder returns a new responder middleware.
-// If will use json.Marshal as default marshal function.
+// When Marshal is nil, it uses Go 1.27 encoding/json/v2 streaming encoder (MarshalWrite).
 // If will use application/json as default content type.
 func NewResponder(config ResponderConfig) elton.Handler {
 	skipper := getSkipper(config.Skipper)
-	marshal := config.Marshal
-	// 如果未定义marshal
-	if marshal == nil {
-		marshal = json.Marshal
-	}
+	customMarshal := config.Marshal
 	contentType := config.ContentType
 	if contentType == "" {
 		contentType = elton.MIMEApplicationJSON
 	}
+	hasOpts := len(config.Options) > 0
+	var joinedOpts jsonv2.Options
+	if hasOpts {
+		joinedOpts = jsonv2.JoinOptions(config.Options...)
+	}
+	streamMode := config.Stream && customMarshal == nil
 
 	return func(c *elton.Context) error {
 		if skipper(c) {
@@ -95,47 +133,77 @@ func NewResponder(config ResponderConfig) elton.Handler {
 			// 如果status code 与 body 都为空，则为非法响应
 			return ErrInvalidResponse
 		}
-		// 如果body是reader，则跳过
+		// 如果body是reader或WriterTo流，则跳过
 		if c.IsReaderBody() {
+			return nil
+		}
+		if _, ok := c.Body.(io.WriterTo); ok {
 			return nil
 		}
 
 		// 判断是否已设置响应头的Content-Type
-		hadContentType := c.GetHeader(elton.HeaderContentType) != ""
+		respHdr := c.Header()
+		hadContentType := len(respHdr[canonHeaderContentType]) > 0 && respHdr[canonHeaderContentType][0] != ""
 
-		var body []byte
 		if c.Body != nil {
 			switch data := c.Body.(type) {
 			case string:
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, elton.MIMETextPlain)
+					respHdr[canonHeaderContentType] = []string{elton.MIMETextPlain}
 				}
-				body = []byte(data)
+				if len(data) != 0 {
+					c.AcquireBodyBuffer().WriteString(data)
+				}
 			case []byte:
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, elton.MIMEBinary)
+					respHdr[canonHeaderContentType] = []string{elton.MIMEBinary}
 				}
-				body = data
+				if len(data) != 0 {
+					c.AcquireBodyBuffer().Write(data)
+				}
 			default:
-				// 使用marshal转换（默认为转换为json）
-				buf, e := marshal(data)
-				if e != nil {
-					// hes.Wrap 对非 hes 错误默认 500 + Exception
-					return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+				if customMarshal == nil {
+					if streamMode {
+						c.Body = &jsonStreamBody{
+							data:    data,
+							opts:    joinedOpts,
+							hasOpts: hasOpts,
+						}
+					} else {
+						buf := c.AcquireBodyBuffer()
+						var e error
+						if hasOpts {
+							e = encodeJSON(buf, data, joinedOpts)
+						} else {
+							e = encodeJSON(buf, data)
+						}
+						if e != nil {
+							c.BodyBuffer = nil
+							// hes.Wrap 对非 hes 错误默认 500 + Exception
+							return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+						}
+						if buf.Len() == 0 {
+							c.BodyBuffer = nil
+						}
+					}
+				} else {
+					raw, e := customMarshal(data)
+					if e != nil {
+						return hes.Wrap(e, hes.WithCategory(ErrResponderCategory))
+					}
+					if len(raw) != 0 {
+						c.AcquireBodyBuffer().Write(raw)
+					}
 				}
 				if !hadContentType {
-					c.SetHeader(elton.HeaderContentType, contentType)
+					respHdr[canonHeaderContentType] = []string{contentType}
 				}
-				body = buf
 			}
 		}
 
 		statusCode := c.StatusCode
 		if statusCode == 0 {
 			statusCode = http.StatusOK
-		}
-		if len(body) != 0 {
-			c.BodyBuffer = bytes.NewBuffer(body)
 		}
 		c.StatusCode = statusCode
 		return nil
