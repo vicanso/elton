@@ -52,6 +52,7 @@ func TestResponder(t *testing.T) {
 		newContext  func() *elton.Context
 		fn          elton.Handler
 		err         error
+		checkErr    func(error)
 		result      *bytes.Buffer
 		statusCode  int
 		contentType string
@@ -120,11 +121,15 @@ func TestResponder(t *testing.T) {
 				}
 				return c
 			},
-			err: &hes.Error{
-				Message:    "json: cannot marshal from Go func()",
-				StatusCode: 500,
-				Category:   ErrResponderCategory,
-				Exception:  true,
+			checkErr: func(err error) {
+				he, ok := hes.As(err)
+				assert.True(ok)
+				assert.Equal(http.StatusInternalServerError, he.StatusCode)
+				assert.Equal(ErrResponderCategory, he.Category)
+				assert.True(he.Exception)
+				var semErr *jsonv2.SemanticError
+				assert.True(errors.As(err, &semErr))
+				assert.Contains(he.Message, "marshal from Go func()")
 			},
 		},
 		// response string
@@ -217,7 +222,9 @@ func TestResponder(t *testing.T) {
 	for _, tt := range tests {
 		c := tt.newContext()
 		err := defaultResponder(c)
-		if err != nil || tt.err != nil {
+		if tt.checkErr != nil {
+			tt.checkErr(err)
+		} else if err != nil || tt.err != nil {
 			assert.Equal(tt.err.Error(), err.Error())
 		}
 		assert.Equal(tt.result, c.BodyBuffer)
@@ -347,7 +354,9 @@ func TestResponderJSONv2OptionsAndStream(t *testing.T) {
 		respErr := httptest.NewRecorder()
 		e.ServeHTTP(respErr, httptest.NewRequest(http.MethodGet, "/bad", nil))
 		assert.NotNil(emitted)
-		assert.Contains(emitted.Error(), "cannot marshal from Go func()")
+		var semErr *jsonv2.SemanticError
+		assert.True(errors.As(emitted, &semErr))
+		assert.Contains(emitted.Error(), "marshal from Go func()")
 
 		// Stream + Compress (no Options slice fast path)
 		eComp := elton.NewWithoutServer()
